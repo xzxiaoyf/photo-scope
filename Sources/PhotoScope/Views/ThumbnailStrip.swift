@@ -63,7 +63,19 @@ final class ThumbnailStrip: NSView, NSCollectionViewDataSource, NSCollectionView
             scrollView.topAnchor.constraint(equalTo: topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(backgroundChanged(_:)),
+            name: ViewerBackground.didChangeNotification, object: nil)
     }
+
+    @objc private func backgroundChanged(_ notification: Notification) {
+        let color = ViewerBackground.current.thumbCell.cgColor
+        for item in collectionView.visibleItems() {
+            (item as? ThumbnailItem)?.applyCellBackground(color)
+        }
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     override func layout() {
         super.layout()
@@ -115,6 +127,13 @@ final class ThumbnailStrip: NSView, NSCollectionViewDataSource, NSCollectionView
             .map { IndexPath(item: $0, section: 0) }
         guard !paths.isEmpty else { return }
         collectionView.reloadItems(at: Set(paths))
+    }
+
+    /// 初选分析完成 / 复位后，只刷新可见单元的角标。
+    func refreshCullingBadges() {
+        for item in collectionView.visibleItems() {
+            (item as? ThumbnailItem)?.refreshCullingBadge()
+        }
     }
 
     // MARK: - 右键菜单
@@ -202,6 +221,7 @@ private final class ThumbnailItem: NSCollectionViewItem {
     private let thumbnailView = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private let badge = NSTextField(labelWithString: "")
+    private var isVideo = false
 
     var currentURL: URL?
 
@@ -219,7 +239,7 @@ private final class ThumbnailItem: NSCollectionViewItem {
         thumbnailView.layer?.cornerRadius = 4
         thumbnailView.layer?.masksToBounds = true
         // 中性深色底：等比缩放留下的留白不会在深色界面里形成刺眼白条
-        thumbnailView.layer?.backgroundColor = NSColor(calibratedWhite: 0.19, alpha: 1).cgColor
+        thumbnailView.layer?.backgroundColor = ViewerBackground.current.thumbCell.cgColor
         container.addSubview(thumbnailView)
 
         nameLabel.frame = NSRect(x: 4, y: 5, width: 124, height: 16)
@@ -229,7 +249,8 @@ private final class ThumbnailItem: NSCollectionViewItem {
         nameLabel.lineBreakMode = .byTruncatingMiddle
         container.addSubview(nameLabel)
 
-        badge.frame = NSRect(x: 96, y: 62, width: 30, height: 16)
+        badge.frame = NSRect(x: 132 - 4 - CullingBadge.width, y: 62,
+                             width: CullingBadge.width, height: 16)
         badge.font = NSFont.boldSystemFont(ofSize: 10)
         badge.textColor = .white
         badge.alignment = .center
@@ -244,23 +265,25 @@ private final class ThumbnailItem: NSCollectionViewItem {
         didSet { updateHighlight() }
     }
 
+    func applyCellBackground(_ color: CGColor) {
+        thumbnailView.layer?.backgroundColor = color
+    }
+
     func configure(with item: MediaItem, image: NSImage?) {
+        applyCellBackground(ViewerBackground.current.thumbCell.cgColor)
         currentURL = item.url
+        isVideo = item.isVideo
         nameLabel.stringValue = item.name
         nameLabel.toolTip = item.name
-
-        let turns = RotationStore.quarterTurns(for: item.url)
-        if item.isVideo {
-            badge.stringValue = "视频"
-            badge.isHidden = false
-        } else if turns != 0 {
-            badge.stringValue = "\(turns * 90)°"
-            badge.isHidden = false
-        } else {
-            badge.isHidden = true
-        }
+        refreshCullingBadge()
         thumbnailView.image = image ?? placeholder(for: item)
         updateHighlight()
+    }
+
+    func refreshCullingBadge() {
+        guard let url = currentURL else { return }
+        CullingBadge.apply(badge, url: url, isVideo: isVideo,
+                           turns: RotationStore.quarterTurns(for: url))
     }
 
     func setThumbnail(_ image: NSImage?) {

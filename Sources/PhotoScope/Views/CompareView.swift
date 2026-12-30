@@ -45,7 +45,7 @@ final class CompareView: NSView {
 
     private func setupViews() {
         wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 1).cgColor
+        layer?.backgroundColor = ViewerBackground.current.pane.cgColor
 
         let stack = NSStackView(views: [leftPane, rightPane])
         stack.orientation = .horizontal
@@ -73,7 +73,22 @@ final class CompareView: NSView {
             self?.onZoomChanged?(value)
         }
         setActive(.left)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(backgroundChanged(_:)),
+            name: ViewerBackground.didChangeNotification, object: nil)
     }
+
+    @objc private func backgroundChanged(_ notification: Notification) {
+        applyBackground(ViewerBackground.current)
+    }
+
+    func applyBackground(_ background: ViewerBackground) {
+        layer?.backgroundColor = background.pane.cgColor
+        leftPane.applyBackground(background)
+        rightPane.applyBackground(background)
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     // MARK: - 数据
 
@@ -177,6 +192,7 @@ private final class ComparePane: NSView {
 
     private let titleButton = NSButton()
     private let nameLabel = NSTextField(labelWithString: "—")
+    private var headerView: NSView?
     private let side: CompareSide
 
     init(side: CompareSide) {
@@ -195,8 +211,9 @@ private final class ComparePane: NSView {
 
         let header = NSView()
         header.wantsLayer = true
-        header.layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1).cgColor
+        header.layer?.backgroundColor = ViewerBackground.current.header.cgColor
         header.translatesAutoresizingMaskIntoConstraints = false
+        headerView = header
 
         titleButton.title = side.title
         titleButton.isBordered = false
@@ -211,7 +228,7 @@ private final class ComparePane: NSView {
         viewer.translatesAutoresizingMaskIntoConstraints = false
 
         nameLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        nameLabel.textColor = .lightGray
+        nameLabel.textColor = ViewerBackground.current.captionText
         nameLabel.alignment = .left
         nameLabel.lineBreakMode = .byTruncatingMiddle
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -248,6 +265,11 @@ private final class ComparePane: NSView {
     func set(name: String, isVideo: Bool) {
         nameLabel.stringValue = isVideo ? "\(name)   （视频封面帧）" : name
         nameLabel.toolTip = name
+    }
+
+    func applyBackground(_ background: ViewerBackground) {
+        headerView?.layer?.backgroundColor = background.header.cgColor
+        nameLabel.textColor = background.captionText
     }
 
     func setActive(_ isActive: Bool) {

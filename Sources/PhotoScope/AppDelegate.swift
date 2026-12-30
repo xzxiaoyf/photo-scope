@@ -15,6 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 1.8：把保存的界面风格应用到整个 App（含后续创建的所有面板）。
+        ViewerBackground.applyAppearance()
+        // 1.8.5：后台预热 Vision 文本识别模型，避免用户第一次点 OCR 等十几秒。
+        OCRReader.warmUp()
         let wc = MainWindowController()
         mainWindowController = wc
         NSApp.mainMenu = buildMainMenu(target: wc)
@@ -57,6 +61,141 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if args.contains("--dump-view-mode") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak wc] in
                 wc?.debugDumpViewMode()
+            }
+        }
+        // 1.8.2 网格缩略图滑杆：--grid-size <96…320>（不写偏好）+ --dump-grid-size
+        if let i = args.firstIndex(of: "--grid-size"), i + 1 < args.count {
+            let raw = args[i + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak wc] in
+                wc?.debugSetGridSize(raw)
+            }
+        }
+        if args.contains("--dump-grid-size") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak wc] in
+                wc?.debugDumpGridSize()
+            }
+        }
+        // 1.8.3 对焦点绿框：--show-focus 打开开关、--dump-focus 打印解析与叠加层几何
+        if args.contains("--show-focus") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak wc] in
+                wc?.debugShowFocus()
+            }
+        }
+        if args.contains("--dump-focus") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak wc] in
+                wc?.debugDumpFocus()
+            }
+        }
+        // 1.8.4 照片初选诊断：--run-culling / --reset-culling / --dump-culling [--culling-delay <sec>]
+        if args.contains("--run-culling") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak wc] in
+                wc?.debugRunCulling()
+            }
+        }
+        if args.contains("--reset-culling") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak wc] in
+                wc?.debugResetCulling()
+            }
+        }
+        if args.contains("--dump-culling") {
+            let delay = valueAfter("--culling-delay", in: args).flatMap(Double.init) ?? 7.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak wc] in
+                wc?.debugDumpCulling()
+            }
+        }
+
+        // 1.8.5 任意裁剪 / OCR 诊断：
+        //   --show-crop [--crop-file <name>] [--crop-rect x,y,w,h]
+        //               [--crop-gesture x1,y1,x2,y2;...] [--save-crop <path>]
+        //               [--dump-crop] [--crop-delay <sec>]
+        //   --show-ocr  [--dump-ocr] [--ocr-delay <sec>]
+        // 目录扫描 + EXIF 排序是异步的，全部动作统一等首张照片就绪后再执行。
+        let cropFileName = valueAfter("--crop-file", in: args)
+        let prepare: (MainWindowController) -> Void = { controller in
+            if let name = cropFileName { controller.selectItem(named: name) }
+        }
+        if args.contains("--show-crop") || args.contains("--crop-rect") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak wc] in
+                wc?.debugWhenReady {
+                    if let wc { prepare(wc) }
+                    wc?.debugShowCrop()
+                }
+            }
+        }
+        if let i = args.firstIndex(of: "--crop-rect"), i + 1 < args.count {
+            let raw = args[i + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { [weak wc] in
+                wc?.debugWhenReady { wc?.debugSetCropRect(raw) }
+            }
+        }
+        if let i = args.firstIndex(of: "--crop-gesture"), i + 1 < args.count {
+            let raw = args[i + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak wc] in
+                wc?.debugWhenReady { wc?.debugWhenCropReady { wc?.debugCropGesture(raw) } }
+            }
+        }
+        if let i = args.firstIndex(of: "--save-crop"), i + 1 < args.count {
+            let path = args[i + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { [weak wc] in
+                wc?.debugWhenReady { wc?.debugSaveCrop(path) }
+            }
+        }
+        if args.contains("--dump-crop") {
+            let delay = valueAfter("--crop-delay", in: args).flatMap(Double.init) ?? 6.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak wc] in
+                wc?.debugDumpCrop()
+            }
+        }
+        if args.contains("--show-ocr") {
+            let start = valueAfter("--ocr-start", in: args).flatMap(Double.init) ?? 1.8
+            DispatchQueue.main.asyncAfter(deadline: .now() + start) { [weak wc] in
+                wc?.debugWhenReady {
+                    if let wc { prepare(wc) }
+                    wc?.debugShowOCR()
+                }
+            }
+        }
+        if args.contains("--dump-ocr") {
+            let delay = valueAfter("--ocr-delay", in: args).flatMap(Double.init) ?? 7.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak wc] in
+                wc?.debugDumpOCR()
+            }
+        }
+
+        // --background dark|gray：启动时切换查看区背景（不改用户偏好之外的状态）
+        if let i = args.firstIndex(of: "--background"), i + 1 < args.count {
+            wc.debugSetBackground(args[i + 1])
+        }
+        if args.contains("--dump-background") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak wc] in
+                wc?.debugDumpBackground()
+            }
+        }
+        // 1.8 设置面板诊断：--show-settings
+        if args.contains("--show-settings") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak wc] in
+                wc?.showSettings(nil)
+            }
+        }
+        // 目录坐标地图诊断：--show-directory-map [--dump-map-points]
+        if args.contains("--show-directory-map") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak wc] in
+                wc?.showDirectoryMap(nil)
+            }
+        }
+        if args.contains("--dump-map-points") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak wc] in
+                wc?.debugDumpMapPoints()
+            }
+        }
+        // 1.8.1 目录地图：自动化触发第 N 个标注点击，核对信息窗体里的坐标文本。
+        if let i = args.firstIndex(of: "--map-click-marker"), i + 1 < args.count,
+           let marker = Int(args[i + 1]) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak wc] in
+                wc?.debugClickMapMarker(marker)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 13.0) { [weak wc] in
+                wc?.debugDumpMapInfoWindow()
             }
         }
         if let i = args.firstIndex(of: "--compare-side"), i + 1 < args.count {
@@ -267,6 +406,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 PhotoScope", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
+        add(appMenu, "设置…", #selector(MainWindowController.showSettings(_:)), ",", target)
+        appMenu.addItem(.separator())
         let hide = appMenu.addItem(withTitle: "隐藏 PhotoScope", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         hide.target = NSApp
         let quit = appMenu.addItem(withTitle: "退出 PhotoScope", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -280,6 +421,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(fileMenu, "打开文件夹…", #selector(MainWindowController.openFolder(_:)), "o", target)
         fileMenu.addItem(.separator())
         add(fileMenu, "另存为 JPG…", #selector(MainWindowController.saveAsJPEG(_:)), "s", target)
+        let saveCropItem = NSMenuItem(title: "保存裁剪为 PNG / JPG…",
+                                      action: #selector(MainWindowController.saveCrop(_:)),
+                                      keyEquivalent: "s")
+        saveCropItem.target = target
+        saveCropItem.keyEquivalentModifierMask = [.command, .shift]
+        saveCropItem.toolTip = "把大图上拖出的裁剪选区按原图像素另存；JPG 保留原始 EXIF"
+        fileMenu.addItem(saveCropItem)
         add(fileMenu, "JPG 导出质量…", #selector(MainWindowController.configureJPEGQuality(_:)), "", target)
         fileMenu.addItem(.separator())
         add(fileMenu, "移到废纸篓…", #selector(MainWindowController.deleteSelectedPhoto(_:)), "", target)
@@ -338,8 +486,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sortMenu = sort
         viewMenu.addItem(sortItem)
         viewMenu.addItem(.separator())
+        let darkBG = NSMenuItem(title: "深色风格", action: #selector(MainWindowController.useDarkBackground(_:)), keyEquivalent: "")
+        darkBG.target = target
+        darkBG.tag = 400
+        viewMenu.addItem(darkBG)
+        let grayBG = NSMenuItem(title: "浅色风格", action: #selector(MainWindowController.useGrayBackground(_:)), keyEquivalent: "")
+        grayBG.target = target
+        grayBG.tag = 401
+        viewMenu.addItem(grayBG)
+        let toggleBG = NSMenuItem(title: "切换深色 / 浅色风格", action: #selector(MainWindowController.toggleBackground(_:)), keyEquivalent: "b")
+        toggleBG.target = target
+        toggleBG.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(toggleBG)
+        viewMenu.addItem(.separator())
         add(viewMenu, "照片信息 (EXIF)", #selector(MainWindowController.toggleInfo(_:)), "i", target)
         add(viewMenu, "在地图上显示", #selector(MainWindowController.showMap(_:)), "m", target)
+        let focusItem = NSMenuItem(title: "显示拍照对焦点",
+                                   action: #selector(MainWindowController.toggleFocusPoints(_:)),
+                                   keyEquivalent: "f")
+        focusItem.target = target
+        focusItem.keyEquivalentModifierMask = [.command, .option]
+        focusItem.tag = 402
+        focusItem.toolTip = "在大图上用绿框标注相机记录的合焦位置；再点一次关闭"
+        viewMenu.addItem(focusItem)
+        let cropItem = NSMenuItem(title: "任意裁剪模式",
+                                  action: #selector(MainWindowController.toggleCropMode(_:)),
+                                  keyEquivalent: "")
+        cropItem.target = target
+        cropItem.tag = 403
+        cropItem.toolTip = "进入裁剪模式后在大图上拖拽选区，⏎ 保存 / Esc 退出"
+        viewMenu.addItem(cropItem)
+        let dirMap = NSMenuItem(title: "在地图上显示目录坐标…",
+                                action: #selector(MainWindowController.showDirectoryMap(_:)), keyEquivalent: "m")
+        dirMap.target = target
+        dirMap.keyEquivalentModifierMask = [.command, .option]
+        dirMap.toolTip = "把当前目录下所有含 GPS 信息的照片标注到高德地图"
+        viewMenu.addItem(dirMap)
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
@@ -351,8 +533,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                  keyEquivalent: "g")
         gpsItem.target = target
         gpsItem.keyEquivalentModifierMask = [.command, .option]
-        gpsItem.toolTip = "用 GPX / TCX 轨迹按拍摄时间给照片写入 GPS"
+        gpsItem.toolTip = "用 GPX / TCX / FIT 轨迹按拍摄时间给照片写入 GPS"
         toolsMenu.addItem(gpsItem)
+        let dirMapItem = NSMenuItem(title: "在地图上显示目录坐标…",
+                                    action: #selector(MainWindowController.showDirectoryMap(_:)),
+                                    keyEquivalent: "")
+        dirMapItem.target = target
+        dirMapItem.toolTip = "读取当前目录每张照片的 GPS，全部标注到高德地图"
+        toolsMenu.addItem(dirMapItem)
+        toolsMenu.addItem(.separator())
+        let cullingItem = NSMenuItem(title: "照片初选（硬门槛 + 连拍分组）",
+                                     action: #selector(MainWindowController.runPhotoCulling(_:)),
+                                     keyEquivalent: "k")
+        cullingItem.target = target
+        cullingItem.keyEquivalentModifierMask = [.command, .option]
+        cullingItem.toolTip = "用锐度信号、EXIF 物理风险与拍摄时间剔除废片并挑出连拍代表"
+        toolsMenu.addItem(cullingItem)
+        let resetCullingItem = NSMenuItem(title: "复位本目录评星 / 初选信息…",
+                                          action: #selector(MainWindowController.resetPhotoCulling(_:)),
+                                          keyEquivalent: "")
+        resetCullingItem.target = target
+        resetCullingItem.toolTip = "清除同目录下全部照片的初选 / 评星信息，恢复原始（不动原文件）"
+        toolsMenu.addItem(resetCullingItem)
+        toolsMenu.addItem(.separator())
+        let toolsCropItem = NSMenuItem(title: "任意裁剪…",
+                                       action: #selector(MainWindowController.toggleCropMode(_:)),
+                                       keyEquivalent: "c")
+        toolsCropItem.target = target
+        toolsCropItem.keyEquivalentModifierMask = [.command, .option]
+        toolsCropItem.toolTip = "在大图上拖拽选区，可另存为 PNG / JPG"
+        toolsMenu.addItem(toolsCropItem)
+        let ocrItem = NSMenuItem(title: "识别图片文字…",
+                                 action: #selector(MainWindowController.recognizeText(_:)),
+                                 keyEquivalent: "t")
+        ocrItem.target = target
+        ocrItem.keyEquivalentModifierMask = [.command, .option]
+        ocrItem.toolTip = "本机 Vision OCR（中英文），结果可直接复制；裁剪时只识别选区"
+        toolsMenu.addItem(ocrItem)
         toolsItem.submenu = toolsMenu
         mainMenu.addItem(toolsItem)
 
@@ -398,6 +615,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for (index, mode) in ViewMode.allCases.enumerated() {
                 menu.item(withTag: 300 + index)?.state = mode == ViewMode.current ? .on : .off
             }
+            menu.item(withTag: 400)?.state = ViewerBackground.current == .dark ? .on : .off
+            menu.item(withTag: 401)?.state = ViewerBackground.current == .gray ? .on : .off
+            menu.item(withTag: 402)?.state = FocusSettings.isEnabled ? .on : .off
+            menu.item(withTag: 403)?.state = mainWindowController?.isCropModeActive == true ? .on : .off
             return
         }
         guard menu === sortMenu else { return }

@@ -12,6 +12,7 @@ private enum ToolbarID {
     static let actual = "ps.actual"
     static let info = "ps.info"
     static let map = "ps.map"
+    static let directoryMap = "ps.directoryMap"
     static let save = "ps.save"
     static let gpsWriter = "ps.gpsWriter"
 }
@@ -37,12 +38,28 @@ final class MainWindowController: NSWindowController,
     private let stripView = ThumbnailStrip()
     private let statusLabel = NSTextField(labelWithString: "请选择左侧目录")
     private let zoomLabel = NSTextField(labelWithString: "")
+    private let statusBarView = NSView()
+    /// 1.8.2 网格缩略图大小滑杆（仅「全部照片列表」显示）。
+    private let sizeControl = ThumbnailSizeControl()
 
     private var toolbarButtons: [String: NSButton] = [:]
     private var viewModeControl: ViewModeControl?
+    private var backgroundButton: NSButton?
+    private var settingsButton: NSButton?
+    /// 1.8.3 拍照对焦点开关（标题栏右侧，不挤占已经很满的工具栏）。
+    private var focusButton: NSButton?
+    /// 1.8.4 照片初选与复位（同样挂标题栏，避免工具栏溢出）。
+    private var cullingButton: NSButton?
+    private var resetCullingButton: NSButton?
+    /// 1.8.5 任意裁剪（开关 / 保存）与图片文字识别。
+    private var cropButton: NSButton?
+    private var saveCropButton: NSButton?
+    private var ocrButton: NSButton?
+    private var ocrController: OCRWindowController?
     private var infoController: MetadataWindowController?
     private var mapController: MapWindowController?
     private var gpsWriterController: GPSWriterWindowController?
+    private var settingsController: SettingsWindowController?
     private var keyMonitor: Any?
     /// 自动化诊断：把保存面板中的质量控件渲染到指定 PNG 路径
     var qualityDumpPath: String?
@@ -65,6 +82,18 @@ final class MainWindowController: NSWindowController,
     private var imageToken = UUID()
     private var metadataToken = UUID()
     private var sortToken = UUID()
+    private var mapScanToken = UUID()
+    /// 1.8.3 对焦点读取的异步 token 与当前照片的解析结果。
+    private var focusToken = UUID()
+    private var focusInfo: FocusInfo?
+    private var focusEnabled = FocusSettings.isEnabled
+    /// 1.8.4 初选分析的异步 token 与进度状态。
+    private var cullingToken = UUID()
+    private var cullingBusy = false
+    /// 1.8.5 裁剪保存 / OCR 的异步 token 与忙状态。
+    private var cropSaveBusy = false
+    private var ocrToken = UUID()
+    private var ocrBusy = false
     /// 最近一次右键/菜单操作的提示，附加在状态栏末尾。
     private var statusNote: String?
     /// Finder「打开方式」传入单个文件时，等目录扫描完成后定位到它。
@@ -76,6 +105,9 @@ final class MainWindowController: NSWindowController,
     private var currentItem: MediaItem? {
         items.indices.contains(currentIndex) ? items[currentIndex] : nil
     }
+
+    /// 「显示」菜单里裁剪模式项的勾选状态。
+    var isCropModeActive: Bool { imageViewer.cropEnabled }
 
     // MARK: - 初始化
 
@@ -164,10 +196,10 @@ final class MainWindowController: NSWindowController,
         gridView.isHidden = true
         compareView.isHidden = true
 
-        let statusBar = NSView()
+        let statusBar = statusBarView
         statusBar.translatesAutoresizingMaskIntoConstraints = false
         statusBar.wantsLayer = true
-        statusBar.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        statusBar.layer?.backgroundColor = ViewerBackground.current.windowBackground.cgColor
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.font = NSFont.systemFont(ofSize: 11)
@@ -179,6 +211,9 @@ final class MainWindowController: NSWindowController,
         zoomLabel.alignment = .right
         statusBar.addSubview(statusLabel)
         statusBar.addSubview(zoomLabel)
+        sizeControl.translatesAutoresizingMaskIntoConstraints = false
+        sizeControl.isHidden = true
+        statusBar.addSubview(sizeControl)
 
         stripView.translatesAutoresizingMaskIntoConstraints = false
         rightPane.addSubview(viewerContainer)
@@ -198,7 +233,11 @@ final class MainWindowController: NSWindowController,
 
             statusLabel.leadingAnchor.constraint(equalTo: statusBar.leadingAnchor, constant: 10),
             statusLabel.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: zoomLabel.leadingAnchor, constant: -10),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: sizeControl.leadingAnchor, constant: -8),
+            sizeControl.trailingAnchor.constraint(equalTo: zoomLabel.leadingAnchor, constant: -10),
+            sizeControl.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
+            sizeControl.widthAnchor.constraint(equalToConstant: 184),
+            sizeControl.heightAnchor.constraint(equalToConstant: 24),
             zoomLabel.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -10),
             zoomLabel.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
             zoomLabel.widthAnchor.constraint(equalToConstant: 70),
@@ -233,13 +272,123 @@ final class MainWindowController: NSWindowController,
         let control = ViewModeControl(selected: viewMode)
         control.onChange = { [weak self] mode in self?.applyViewMode(mode, persist: true) }
         viewModeControl = control
-        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 108, height: 28))
+        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 382, height: 28))
         holder.addSubview(control)
         control.frame.origin = NSPoint(x: 2, y: 1)
+
+        // 对焦点开关：绿框显示 / 关闭，与风格、设置入口一起放在标题栏右侧。
+        let focus = NSButton(frame: NSRect(x: 110, y: 2, width: 30, height: 26))
+        focus.image = NSImage(systemSymbolName: "viewfinder.circle",
+                              accessibilityDescription: "显示拍照对焦点")
+        focus.imagePosition = .imageOnly
+        focus.isBordered = false
+        focus.target = self
+        focus.action = #selector(toggleFocusPoints(_:))
+        holder.addSubview(focus)
+        focusButton = focus
+
+        // 界面风格切换与设置入口和视图模式一起放在标题栏右侧，不占用工具栏宽度。
+        let bgButton = NSButton(frame: NSRect(x: 144, y: 2, width: 30, height: 26))
+        bgButton.image = NSImage(systemSymbolName: ViewerBackground.current.iconName,
+                                 accessibilityDescription: "切换深色 / 浅色风格")
+        bgButton.imagePosition = .imageOnly
+        bgButton.isBordered = false
+        bgButton.target = self
+        bgButton.action = #selector(toggleBackground(_:))
+        holder.addSubview(bgButton)
+        backgroundButton = bgButton
+
+        let gear = NSButton(frame: NSRect(x: 176, y: 2, width: 30, height: 26))
+        gear.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")
+        gear.imagePosition = .imageOnly
+        gear.isBordered = false
+        gear.target = self
+        gear.action = #selector(showSettings(_:))
+        gear.toolTip = "设置…（⌘,）：界面风格与高德 API Key"
+        holder.addSubview(gear)
+        settingsButton = gear
+
+        // 1.8.4 照片初选（硬门槛剔除 + 连拍分组）与复位：复位只清本机索引，不动原文件。
+        let culling = NSButton(frame: NSRect(x: 212, y: 2, width: 30, height: 26))
+        culling.image = NSImage(systemSymbolName: "checkmark.seal",
+                                accessibilityDescription: "照片初选")
+        culling.imagePosition = .imageOnly
+        culling.isBordered = false
+        culling.target = self
+        culling.action = #selector(runPhotoCulling(_:))
+        culling.toolTip = "照片初选：硬门槛剔除 + 连拍分组选代表（⌥⌘K）"
+        holder.addSubview(culling)
+        cullingButton = culling
+
+        let reset = NSButton(frame: NSRect(x: 246, y: 2, width: 30, height: 26))
+        reset.image = NSImage(systemSymbolName: "arrow.counterclockwise.circle",
+                              accessibilityDescription: "复位评星信息")
+        reset.imagePosition = .imageOnly
+        reset.isBordered = false
+        reset.target = self
+        reset.action = #selector(resetPhotoCulling(_:))
+        reset.toolTip = "复位：清除本目录全部照片的初选 / 评星信息，恢复原始"
+        holder.addSubview(reset)
+        resetCullingButton = reset
+
+        // 1.8.5 任意裁剪：开关 → 拖拽选区 → 保存为 PNG / JPG（JPG 带原始 EXIF）。
+        let crop = NSButton(frame: NSRect(x: 280, y: 2, width: 30, height: 26))
+        crop.image = NSImage(systemSymbolName: "crop", accessibilityDescription: "任意裁剪")
+        crop.imagePosition = .imageOnly
+        crop.isBordered = false
+        crop.target = self
+        crop.action = #selector(toggleCropMode(_:))
+        holder.addSubview(crop)
+        cropButton = crop
+
+        let saveCrop = NSButton(frame: NSRect(x: 314, y: 2, width: 30, height: 26))
+        saveCrop.image = NSImage(systemSymbolName: "square.and.arrow.down.on.square",
+                                 accessibilityDescription: "保存裁剪")
+        saveCrop.imagePosition = .imageOnly
+        saveCrop.isBordered = false
+        saveCrop.target = self
+        saveCrop.action = #selector(saveCrop(_:))
+        holder.addSubview(saveCrop)
+        saveCropButton = saveCrop
+
+        let ocr = NSButton(frame: NSRect(x: 348, y: 2, width: 30, height: 26))
+        ocr.image = NSImage(systemSymbolName: "text.viewfinder",
+                            accessibilityDescription: "识别图片文字")
+        ocr.imagePosition = .imageOnly
+        ocr.isBordered = false
+        ocr.target = self
+        ocr.action = #selector(recognizeText(_:))
+        ocr.toolTip = "识别图片文字：可选中并复制；裁剪模式下只识别选区（⌥⌘T）"
+        holder.addSubview(ocr)
+        ocrButton = ocr
+
+        updateBackgroundButton()
+        updateFocusButton()
+        updateCullingButtons()
+        updateCropButtons()
+
         let accessory = NSTitlebarAccessoryViewController()
         accessory.view = holder
         accessory.layoutAttribute = .right
         window?.addTitlebarAccessoryViewController(accessory)
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appearanceChanged(_:)),
+            name: ViewerBackground.didChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settingsRequested(_:)),
+            name: SettingsWindowController.openRequestNotification, object: nil)
+    }
+
+    @objc private func settingsRequested(_ notification: Notification) {
+        showSettings(nil)
+    }
+
+    /// 风格切换后刷新手工设置的静态 CGColor（动态 NSColor 由 AppKit 自行更新）。
+    @objc private func appearanceChanged(_ notification: Notification) {
+        statusBarView.layer?.backgroundColor = ViewerBackground.current.windowBackground.cgColor
+        viewModeControl?.refreshAppearance()
+        updateBackgroundButton()
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -254,6 +403,7 @@ final class MainWindowController: NSWindowController,
             NSToolbarItem.Identifier(ToolbarID.actual),
             NSToolbarItem.Identifier(ToolbarID.info),
             NSToolbarItem.Identifier(ToolbarID.map),
+            NSToolbarItem.Identifier(ToolbarID.directoryMap),
             NSToolbarItem.Identifier(ToolbarID.save),
             NSToolbarItem.Identifier(ToolbarID.gpsWriter)
         ]
@@ -277,6 +427,7 @@ final class MainWindowController: NSWindowController,
             ToolbarID.actual: ("实际大小", "1.circle", #selector(actualSize(_:))),
             ToolbarID.info: ("信息", "info.circle", #selector(toggleInfo(_:))),
             ToolbarID.map: ("地图位置", "mappin.circle", #selector(showMap(_:))),
+            ToolbarID.directoryMap: ("目录坐标", "map", #selector(showDirectoryMap(_:))),
             ToolbarID.save: ("另存为 JPG", "square.and.arrow.down", #selector(saveAsJPEG(_:))),
             ToolbarID.gpsWriter: ("轨迹写入 GPS", "location.circle", #selector(showGPSWriter(_:)))
         ]
@@ -309,6 +460,14 @@ final class MainWindowController: NSWindowController,
 
     private func setupInteractions() {
         treeView.delegate = self
+        sizeControl.onChange = { size in GridThumbnailSize.current = size }
+        sizeControl.setSize(GridThumbnailSize.current)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(gridSizeChanged(_:)),
+            name: GridThumbnailSize.didChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(cullingDidChange(_:)),
+            name: CullingStore.didChangeNotification, object: nil)
         stripView.onSelect = { [weak self] index in
             self?.select(index: index)
         }
@@ -330,6 +489,10 @@ final class MainWindowController: NSWindowController,
             guard let self, self.viewMode == .single else { return }
             self.zoomLabel.stringValue = String(format: "%.0f%%", magnification * 100)
         }
+        imageViewer.onCropChanged = { [weak self] _ in
+            self?.updateCropButtons()
+            self?.updateStatus()
+        }
         compareView.onZoomChanged = { [weak self] magnification in
             guard let self, self.viewMode == .compare else { return }
             self.zoomLabel.stringValue = String(format: "%.0f%%", magnification * 100)
@@ -345,8 +508,22 @@ final class MainWindowController: NSWindowController,
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self, self.window?.isKeyWindow == true else { return event }
-            if self.window?.firstResponder is NSTextView { return event }
+            // 滑杆获得焦点时把 ←/→ 留给系统调节数值，不要切成上一张/下一张。
+            if self.window?.firstResponder is NSTextView
+                || self.window?.firstResponder is NSSlider { return event }
             switch event.keyCode {
+            case 53: // Esc：退出裁剪模式
+                if self.imageViewer.cropEnabled {
+                    self.setCropMode(false)
+                    return nil
+                }
+                return event
+            case 36: // Return：裁剪模式下直接保存选区
+                if self.imageViewer.cropEnabled, !self.imageViewer.cropSelection.isEmpty {
+                    self.saveCrop(nil)
+                    return nil
+                }
+                return event
             case 123: // ←
                 self.previousPhoto(nil)
                 return nil
@@ -443,6 +620,7 @@ final class MainWindowController: NSWindowController,
                 }
                 self.select(index: index)
                 self.updateToolbarState()
+                self.updateCullingButtons()
                 self.statusNote = note
                 self.updateStatus()
             }
@@ -453,11 +631,16 @@ final class MainWindowController: NSWindowController,
 
     private func select(index: Int) {
         statusNote = nil
+        // 换照片时收起裁剪选区，避免把上一张的框带到新照片上。
+        if imageViewer.cropEnabled { setCropMode(false) }
         guard index >= 0, index < items.count else {
             currentIndex = -1
             currentMetadata = nil
             imageToken = UUID()
             metadataToken = UUID()
+            focusToken = UUID()
+            focusInfo = nil
+            imageViewer.focusBoxes = []
             stripView.select(index: -1)
             presentCurrentImage(for: nil)
             infoController?.update(with: nil, fileName: nil)
@@ -468,10 +651,17 @@ final class MainWindowController: NSWindowController,
 
         currentIndex = index
         currentMetadata = nil
+        focusInfo = nil
         let item = items[index]
         stripView.select(index: index)
         presentCurrentImage(for: item)
         loadMetadata(for: item)
+        if focusEnabled, viewMode == .single, !item.isVideo {
+            loadFocusPoints(for: item, notifyIfMissing: false)
+        } else {
+            focusToken = UUID()
+            imageViewer.focusBoxes = []
+        }
         updateToolbarState()
         updateStatus()
     }
@@ -509,6 +699,7 @@ final class MainWindowController: NSWindowController,
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.imageToken == imageLoad else { return }
                         self.imageViewer.setImage(image)
+                        self.applyFocusBoxes()
                         self.zoomLabel.stringValue = String(format: "%.0f%%",
                                                             self.imageViewer.magnification * 100)
                     }
@@ -554,9 +745,11 @@ final class MainWindowController: NSWindowController,
 
     /// 切换显示方式。persist = false 用于启动恢复 / 自动化诊断，不改动用户偏好。
     func applyViewMode(_ mode: ViewMode, persist: Bool) {
+        if mode != .single, imageViewer.cropEnabled { setCropMode(false) }
         viewMode = mode
         if persist { ViewMode.current = mode }
         viewModeControl?.setSelected(mode)
+        sizeControl.isHidden = (mode != .grid)
 
         if mode == .grid {
             gridView.reload(items: items)
@@ -569,6 +762,7 @@ final class MainWindowController: NSWindowController,
             compareView.clear()
         }
         presentCurrentImage(for: currentItem)
+        applyFocusBoxes()
         updateToolbarState()
         updateStatus()
         NSLog("PhotoScope view mode -> %@", mode.rawValue)
@@ -615,11 +809,14 @@ final class MainWindowController: NSWindowController,
         setEnabled(ToolbarID.actual, canZoom)
         setEnabled(ToolbarID.info, hasItem)
         setEnabled(ToolbarID.map, hasGPS)
+        setEnabled(ToolbarID.directoryMap, !items.isEmpty)
         setEnabled(ToolbarID.save, hasItem)
 
         let infoVisible = infoController?.window?.isVisible ?? false
         toolbarButtons[ToolbarID.info]?.contentTintColor = infoVisible ? .controlAccentColor : nil
         toolbarButtons[ToolbarID.map]?.contentTintColor = hasGPS ? .controlAccentColor : nil
+        updateFocusButton()
+        updateCropButtons()
         updateSaveToolTip()
     }
 
@@ -657,6 +854,23 @@ final class MainWindowController: NSWindowController,
             let active = compareActive == .left ? "A" : "B"
             parts.append("\(active) 侧编辑中 · A \(left) ↔ B \(right)")
         }
+        if focusEnabled, let info = focusInfo, viewMode == .single {
+            parts.append("对焦点：\(info.summary)")
+        }
+        if let record = CullingStore.record(for: item.url) {
+            parts.append("本张：\(record.verdict.title)"
+                         + (record.isRepresentative ? " · 组代表" : ""))
+        }
+        if imageViewer.cropEnabled, viewMode == .single {
+            if imageViewer.cropSelection.isEmpty {
+                parts.append("裁剪模式：拖拽画框 · Esc 退出")
+            } else {
+                parts.append(imageViewer.cropSelection.summary(pixelSize: imageViewer.cropSourcePixelSize))
+                parts.append("⏎ 保存裁剪")
+            }
+        }
+        if ocrBusy { parts.append("正在识别文字…") }
+        if cropSaveBusy { parts.append("正在保存裁剪…") }
         if let note = statusNote { parts.append(note) }
         statusLabel.stringValue = parts.joined(separator: "   •   ")
     }
@@ -758,7 +972,9 @@ final class MainWindowController: NSWindowController,
                 failures.append("\(item.name)：\(error.localizedDescription)")
             }
         }
-        RotationStore.purge(targets.filter { removed.contains($0.url.standardizedFileURL) }.map(\.url))
+        let purged = targets.filter { removed.contains($0.url.standardizedFileURL) }.map(\.url)
+        RotationStore.purge(purged)
+        CullingStore.purge(purged)
         guard !removed.isEmpty else {
             showWarning("未能移到废纸篓", failures.joined(separator: "\n"))
             return
@@ -830,13 +1046,534 @@ final class MainWindowController: NSWindowController,
     }
 
     private func showWarning(_ title: String, _ detail: String) {
+        showNotice(title, detail, style: .warning)
+    }
+
+    private func showNotice(_ title: String, _ detail: String, style: NSAlert.Style) {
         let alert = NSAlert()
-        alert.alertStyle = .warning
+        alert.alertStyle = style
         alert.messageText = title
         alert.informativeText = detail
         alert.addButton(withTitle: "好")
         guard let window = window else { return }
         alert.beginSheetModal(for: window)
+    }
+
+    // MARK: - 拍照对焦点（1.8.3）
+
+    /// 标题栏按钮 / 「显示」菜单 / ⌥⌘F：显示或关闭绿框对焦点。
+    @objc func toggleFocusPoints(_ sender: Any?) {
+        if focusEnabled {
+            focusEnabled = false
+            FocusSettings.isEnabled = false
+            focusToken = UUID()
+            focusInfo = nil
+            imageViewer.focusBoxes = []
+            statusNote = "已关闭对焦点显示"
+            updateFocusButton()
+            updateStatus()
+            return
+        }
+        guard viewMode == .single, let item = currentItem, !item.isVideo else {
+            showNotice("仅在大图显示时可用", "请先切到「单张大图」并选中一张照片，再打开对焦点显示。",
+                       style: .informational)
+            return
+        }
+        focusEnabled = true
+        FocusSettings.isEnabled = true
+        updateFocusButton()
+        loadFocusPoints(for: item, notifyIfMissing: true)
+    }
+
+    private func loadFocusPoints(for item: MediaItem, notifyIfMissing: Bool) {
+        let token = UUID()
+        focusToken = token
+        statusLabel.stringValue = "正在读取「\(item.name)」的 MakerNote 对焦点…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let info = FocusPointReader.read(item.url)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.focusToken == token, self.focusEnabled else { return }
+                self.focusInfo = info
+                self.applyFocusBoxes()
+                self.updateToolbarState()
+                self.updateStatus()
+                guard notifyIfMissing else { return }
+                if let info {
+                    self.statusNote = "显示对焦点：\(info.summary)"
+                    self.updateStatus()
+                } else {
+                    var detail = "「\(item.name)」没有记录可用的对焦点坐标。\n\n"
+                        + "常见原因：手机 / 经过编辑导出的照片不含厂商 MakerNote；"
+                        + "部分机型只记录对焦点编号而没有坐标；手动对焦或视频也可能不写。"
+                    if !ExifTool.isAvailable() {
+                        detail += "\n\n另外：未检测到 exiftool，Sony / Canon / Nikon 的私有对焦点数据无法解码，"
+                            + "目前只能读取标准 EXIF 的 SubjectArea 主体区域。"
+                    }
+                    self.showNotice("没有对焦点", detail, style: .informational)
+                    self.statusNote = "没有对焦点"
+                    self.updateStatus()
+                }
+            }
+        }
+    }
+
+    /// 把 MakerNote 的原始坐标按 EXIF 方向与用户追加旋转映射到当前显示的 NSImage。
+    private func applyFocusBoxes() {
+        guard focusEnabled, viewMode == .single,
+              let item = currentItem, !item.isVideo,
+              let info = focusInfo else {
+            imageViewer.focusBoxes = []
+            return
+        }
+        let mapped = FocusGeometry.boxes(info.boxes,
+                                         orientation: ImageDecoder.orientation(for: item.url),
+                                         quarterTurns: RotationStore.quarterTurns(for: item.url))
+        imageViewer.focusBoxes = mapped
+    }
+
+    private func updateFocusButton() {
+        let available = viewMode == .single && (currentItem.map { !$0.isVideo } ?? false)
+        focusButton?.isEnabled = available
+        focusButton?.contentTintColor = focusEnabled
+            ? FocusOverlayView.green : .secondaryLabelColor
+        focusButton?.toolTip = focusEnabled
+            ? "关闭对焦点显示（⌥⌘F）"
+            : "显示拍照对焦点，绿框标注（⌥⌘F；需 exiftool 读取 MakerNote）"
+    }
+
+    /// 自动化诊断：--dump-focus，打印当前照片的对焦点与绿框几何。
+    func debugDumpFocus() {
+        let info = focusInfo
+        print("FOCUS enabled=\(focusEnabled ? 1 : 0) mode=\(viewMode.rawValue) "
+              + "source=\(info?.source ?? "none") boxes=\(info?.boxes.count ?? 0) "
+              + "detail=\(info?.detail ?? "none") exiftool=\(ExifTool.isAvailable() ? 1 : 0)")
+        print(imageViewer.debugFocusOverlayText)
+    }
+
+    /// 自动化诊断：--show-focus，等价于点击标题栏按钮；已开启时仍强制重读并提示。
+    func debugShowFocus() {
+        if !focusEnabled {
+            toggleFocusPoints(nil)
+        } else if let item = currentItem {
+            loadFocusPoints(for: item, notifyIfMissing: true)
+        }
+    }
+
+    // MARK: - 照片初选（1.8.4：硬门槛剔除 + 连拍分组选代表）
+
+    /// 标题栏按钮 / 「工具」菜单 / ⌥⌘K：对当前目录跑一次初选。
+    @objc func runPhotoCulling(_ sender: Any?) {
+        runCulling(notify: true)
+    }
+
+    private func runCulling(notify: Bool) {
+        guard !cullingBusy else { return }
+        guard currentDirectory != nil, !items.isEmpty else {
+            showWarning("没有可分析的照片", "请先在左侧选择一个包含照片的目录。")
+            return
+        }
+        let snapshot = items
+        let token = UUID()
+        cullingToken = token
+        cullingBusy = true
+        statusLabel.stringValue = "正在初选 \(snapshot.count) 张照片（读取 EXIF + 测量锐度）…"
+        updateCullingButtons()
+
+        PhotoCullingAnalyzer.analyze(snapshot, progress: { [weak self] done, total in
+            guard let self, self.cullingToken == token else { return }
+            self.statusLabel.stringValue = "正在初选… \(done)/\(total)"
+        }, completion: { [weak self] summary, records in
+            guard let self, self.cullingToken == token else { return }
+            CullingStore.merge(records)
+            self.cullingBusy = false
+            self.updateCullingButtons()
+            self.statusNote = summary.text
+            self.updateStatus()
+            guard notify else { return }
+            self.showNotice("照片初选完成",
+                            "\(summary.text)\n\n"
+                            + "剔除：锐度偏低且批内垫底 / 快门-焦距-ISO 物理风险；"
+                            + "精选：连拍组内锐度最高的一张。\n"
+                            + "全部结果只记录在本机索引，不改动原文件；"
+                            + "点标题栏复位按钮可一键清除本目录的初选 / 评星信息。",
+                            style: .informational)
+        })
+    }
+
+    /// 复位按钮 / 「工具」菜单：清除同目录下全部照片的初选 / 评星信息，恢复原始。
+    @objc func resetPhotoCulling(_ sender: Any?) {
+        resetCulling(confirm: true)
+    }
+
+    private func resetCulling(confirm: Bool) {
+        guard let directory = currentDirectory else { return }
+        let count = CullingStore.count(in: directory)
+        guard count > 0 else {
+            if confirm {
+                showNotice("没有需要复位的信息",
+                           "「\(directory.lastPathComponent)」下没有记录初选 / 评星信息。",
+                           style: .informational)
+            }
+            return
+        }
+        let finish = { [weak self] in
+            let removed = CullingStore.reset(directory: directory)
+            self?.cullingToken = UUID()
+            self?.cullingBusy = false
+            self?.gridView.refreshCullingBadges()
+            self?.stripView.refreshCullingBadges()
+            self?.updateCullingButtons()
+            self?.statusNote = "已复位：清除 \(removed) 张照片的初选 / 评星信息"
+            self?.updateStatus()
+        }
+        guard confirm, let window else { finish(); return }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "复位本目录的初选 / 评星信息？"
+        alert.informativeText = "将清除「\(directory.lastPathComponent)」下 \(count) 张照片的剔除 / 精选标记与连拍分组，恢复原始状态。\n\n"
+            + "只清除程序本机记录的信息，不会删除、移动或改写任何照片文件。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "清除信息")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertSecondButtonReturn { finish() }
+        }
+    }
+
+    @objc private func cullingDidChange(_ notification: Notification) {
+        gridView.refreshCullingBadges()
+        stripView.refreshCullingBadges()
+        updateCullingButtons()
+        updateStatus()
+    }
+
+    private func updateCullingButtons() {
+        let usable = currentDirectory != nil && !items.isEmpty
+        cullingButton?.isEnabled = usable && !cullingBusy
+        cullingButton?.contentTintColor = cullingBusy ? .controlAccentColor : .secondaryLabelColor
+        let count = currentDirectory.map { CullingStore.count(in: $0) } ?? 0
+        resetCullingButton?.isEnabled = count > 0 && !cullingBusy
+        resetCullingButton?.contentTintColor = count > 0 ? .systemOrange : .secondaryLabelColor
+        resetCullingButton?.toolTip = count > 0
+            ? "复位：清除本目录 \(count) 张照片的初选 / 评星信息，恢复原始"
+            : "复位（当前目录没有初选 / 评星信息）"
+    }
+
+    // MARK: - 自动化诊断（1.8.4）
+
+    func debugRunCulling() { runCulling(notify: false) }
+
+    func debugResetCulling() { resetCulling(confirm: false) }
+
+    func debugDumpCulling() {
+        let summary = CullingStore.summary(for: items)
+        let directory = currentDirectory?.path ?? "none"
+        print("CULLING dir=\(directory) items=\(items.count) analyzed=\(summary.analyzed) "
+              + "rejected=\(summary.rejected) kept=\(summary.kept) pick=\(summary.pick) "
+              + "groups=\(summary.groups) unmeasured=\(summary.unmeasured) "
+              + "busy=\(cullingBusy ? 1 : 0) store=\(CullingStore.count(in: currentDirectory ?? URL(fileURLWithPath: "/__none__")))")
+        for (index, item) in items.enumerated()
+        where CullingStore.record(for: item.url)?.verdict == .rejected {
+            let record = CullingStore.record(for: item.url)!
+            print(String(format: "CULLINGREJECT index=%d name=%@ sharp=%.2f pct=%.2f reasons=%@",
+                         index, item.name, record.sharpness, record.percentile,
+                         record.reasons.joined(separator: " | ")))
+        }
+        for item in items.prefix(12) {
+            guard let record = CullingStore.record(for: item.url) else {
+                print("CULLINGITEM \(item.name) none")
+                continue
+            }
+            print(String(format: "CULLINGITEM %@ verdict=%@ sharp=%.2f pct=%.2f group=%d rep=%d reasons=%@",
+                         item.name, record.verdict.rawValue, record.sharpness,
+                         record.percentile, record.group, record.isRepresentative ? 1 : 0,
+                         record.reasons.joined(separator: " | ")))
+        }
+    }
+
+    // MARK: - 任意裁剪与图片文字识别（1.8.5）
+
+    /// 标题栏裁剪图标 / 「工具」菜单 / ⌥⌘C：进入或退出裁剪模式。
+    @objc func toggleCropMode(_ sender: Any?) {
+        setCropMode(!imageViewer.cropEnabled)
+    }
+
+    func setCropMode(_ on: Bool) {
+        guard on else {
+            imageViewer.cropEnabled = false
+            statusNote = "已退出裁剪模式"
+            updateCropButtons()
+            updateStatus()
+            return
+        }
+        guard viewMode == .single, let item = currentItem, !item.isVideo else {
+            showNotice("仅在大图显示时可用",
+                       "请先切到「单张大图」并选中一张照片，再开启任意裁剪。",
+                       style: .informational)
+            return
+        }
+        imageViewer.cropSourcePixelSize = cropSourcePixelSize(for: item)
+        imageViewer.cropEnabled = true
+        statusNote = "裁剪模式：拖拽画框，⏎ 保存裁剪 / Esc 退出"
+        updateCropButtons()
+        updateStatus()
+    }
+
+    /// 不解码全图，只按 EXIF 方向与用户旋转推导原始像素尺寸（选区上的尺寸标签用）。
+    private func cropSourcePixelSize(for item: MediaItem) -> CGSize? {
+        guard let raw = ImageDecoder.pixelSize(for: item.url) else { return nil }
+        return CropGeometry.orientedPixelSize(
+            raw: raw,
+            orientation: ImageDecoder.orientation(for: item.url),
+            quarterTurns: RotationStore.quarterTurns(for: item.url))
+    }
+
+    /// 标题栏保存图标 / 「文件」菜单 / ⏎：把选区另存为 PNG 或 JPG。
+    @objc func saveCrop(_ sender: Any?) {
+        guard let item = currentItem, let window = window else { return }
+        guard viewMode == .single, !item.isVideo else {
+            showNotice("仅在大图显示时可用", "请先切到「单张大图」并选中一张照片。",
+                       style: .informational)
+            return
+        }
+        let crop = imageViewer.cropSelection
+        guard !crop.isEmpty else {
+            showNotice("还没有裁剪范围",
+                       "先点标题栏裁剪图标（⌥⌘C）进入裁剪模式，再在图片上拖拽出范围。",
+                       style: .informational)
+            return
+        }
+        guard !cropSaveBusy else { return }
+
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = CropGeometry.suggestedName(for: item, format: .jpg)
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [.jpeg, .png]
+        panel.message = "按原图像素导出选区；JPG 保留原始 EXIF / GPS，PNG 无损"
+        let accessory = CropSaveAccessoryView()
+        accessory.onFormatChanged = { [weak panel] format in
+            guard let panel else { return }
+            let base = (panel.nameFieldStringValue as NSString).deletingPathExtension
+            panel.nameFieldStringValue = base + "." + format.pathExtension
+        }
+        panel.accessoryView = accessory
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let destination = panel.url else { return }
+            // 以保存面板最终的文件扩展名为准，避免格式弹钮与手动改名不一致。
+            let format = CropFormat.from(destination)
+            let quality = JPEGExporter.clamped(accessory.quality)
+            if format == .jpg { JPEGExporter.preferredQuality = quality }
+            self?.performCropExport(item: item, cropRect: crop, format: format,
+                                    to: destination, quality: quality)
+        }
+    }
+
+    /// 导出放在后台线程：全尺寸解码 + 裁剪 + 写元数据都比较耗时。
+    private func performCropExport(item: MediaItem, cropRect: CropRect,
+                                   format: CropFormat, to destination: URL,
+                                   quality: Double) {
+        cropSaveBusy = true
+        statusLabel.stringValue = "正在保存裁剪（\(format.title)）…"
+        updateCropButtons()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let result = try CropExporter.export(item, cropRect: cropRect,
+                                                     format: format, to: destination,
+                                                     quality: quality)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.cropSaveBusy = false
+                    self.updateCropButtons()
+                    let exifNote: String
+                    if format == .jpg {
+                        exifNote = result.metadataPreserved
+                            ? "，已保留 EXIF/GPS（\(result.metadataGroupCount) 组）"
+                            : "，元数据写入失败，仅保存图像"
+                    } else {
+                        exifNote = result.metadataPreserved ? "，已写入 EXIF" : ""
+                    }
+                    self.statusNote = "已保存裁剪 \(format.title) "
+                        + "\(Int(result.pixelSize.width))×\(Int(result.pixelSize.height))"
+                        + "\(exifNote)：\(result.url.lastPathComponent)"
+                    self.updateStatus()
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.cropSaveBusy = false
+                    self?.updateCropButtons()
+                    self?.showExportError(error)
+                }
+            }
+        }
+    }
+
+    /// 标题栏文字图标 / 「工具」菜单 / ⌥⌘T：本机 Vision OCR，结果可一键复制。
+    /// 裁剪模式下有选区时只识别选区，否则识别全图。
+    @objc func recognizeText(_ sender: Any?) {
+        guard let item = currentItem, !item.isVideo else {
+            showNotice("没有可识别的照片", "请先选中一张照片；视频不做文字识别。",
+                       style: .informational)
+            return
+        }
+        guard !ocrBusy else { return }
+        let crop: CropRect? = {
+            guard imageViewer.cropEnabled, viewMode == .single,
+                  !imageViewer.cropSelection.isEmpty else { return nil }
+            return imageViewer.cropSelection
+        }()
+        let scope = crop == nil ? "全图" : "裁剪选区"
+        let token = UUID()
+        ocrToken = token
+        ocrBusy = true
+        statusLabel.stringValue = "正在识别「\(item.name)」的文字（\(scope)）…"
+        updateCropButtons()
+        updateStatus()
+
+        // 解码放后台；Vision 在 GUI 进程里由后台队列执行会等十几秒（模型初始化与
+        // AppKit 主线程争用），主线程同步 perform 反而只需几百毫秒。
+        DispatchQueue.global(qos: .userInitiated).async {
+            let decoded = ImageDecoder.bounded(url: item.url, maxPixel: OCRReader.maxPixel)?.cgImage
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.ocrToken == token else { return }
+                self.finishOCR(decoded: decoded, item: item, scope: scope, crop: crop)
+            }
+        }
+    }
+
+    private func finishOCR(decoded: CGImage?, item: MediaItem, scope: String, crop: CropRect?) {
+        let outcome: Result<OCRResult, Error>
+        do {
+            guard let decoded else { throw OCRError.requestFailed("无法解码该照片") }
+            outcome = .success(try OCRReader.read(decoded, cropRect: crop))
+        } catch {
+            outcome = .failure(error)
+        }
+        ocrBusy = false
+        updateCropButtons()
+        if ocrController == nil { ocrController = OCRWindowController() }
+        switch outcome {
+        case .success(let result):
+            ocrController?.show(result: result, fileName: item.name, scope: scope)
+            statusNote = "文字识别：\(scope) · \(result.summary)"
+                + (result.text.isEmpty ? " · 没有识别到文字" : " · 可直接 ⌘C 复制")
+        case .failure(let error):
+            ocrController?.showMessage("识别失败：\(error.localizedDescription)")
+            statusNote = "文字识别失败：\(error.localizedDescription)"
+        }
+        updateStatus()
+    }
+
+    private func updateCropButtons() {
+        let canCrop = viewMode == .single && (currentItem.map { !$0.isVideo } ?? false)
+        let active = imageViewer.cropEnabled && canCrop
+        let hasSelection = active && !imageViewer.cropSelection.isEmpty
+        cropButton?.isEnabled = canCrop
+        cropButton?.contentTintColor = active ? .controlAccentColor : .secondaryLabelColor
+        cropButton?.toolTip = active
+            ? "退出裁剪模式（⌥⌘C / Esc）"
+            : "任意裁剪：在大图上拖拽选区，另存为 PNG / JPG（⌥⌘C）"
+        saveCropButton?.isEnabled = hasSelection && !cropSaveBusy
+        saveCropButton?.contentTintColor = hasSelection ? .controlAccentColor : .secondaryLabelColor
+        saveCropButton?.toolTip = hasSelection
+            ? "保存裁剪选区为 PNG 或 JPG（⏎）；JPG 保留原始 EXIF"
+            : "保存裁剪（需先在裁剪模式拖出选区）"
+        ocrButton?.isEnabled = (currentItem?.isVideo == false) && !ocrBusy
+        ocrButton?.contentTintColor = ocrBusy ? .controlAccentColor : .secondaryLabelColor
+        ocrButton?.toolTip = "识别图片文字并可复制（⌥⌘T）"
+            + (active ? "；当前只识别裁剪选区" : "")
+    }
+
+    // MARK: - 自动化诊断（1.8.5）
+
+    /// 目录扫描 / 排序是异步的；诊断动作等首张照片真正加载出来再执行。
+    func debugWhenReady(_ action: @escaping () -> Void, attempt: Int = 0) {
+        if currentItem != nil { action(); return }
+        guard attempt < 30 else {
+            NSLog("PhotoScope debugWhenReady timed out")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.debugWhenReady(action, attempt: attempt + 1)
+        }
+    }
+
+    /// 合成拖拽要等图片解码完成（叠加层画布有尺寸），否则命中检测会在零尺寸视图上退化成「画新框」。
+    func debugWhenCropReady(_ action: @escaping () -> Void, attempt: Int = 0) {
+        if imageViewer.debugCropOverlaySize.width > 1 && imageViewer.debugCropOverlaySize.height > 1 {
+            action()
+            return
+        }
+        guard attempt < 40 else {
+            NSLog("PhotoScope debugWhenCropReady timed out")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.debugWhenCropReady(action, attempt: attempt + 1)
+        }
+    }
+
+    func debugShowCrop() {
+        if viewMode != .single { applyViewMode(.single, persist: false) }
+        setCropMode(true)
+    }
+
+    /// --crop-rect x,y,w,h：直接设置归一化选区，便于无交互导出 / 截图。
+    func debugSetCropRect(_ raw: String) {
+        let parts = raw.split(separator: ",").compactMap { Double($0) }
+        guard parts.count == 4 else {
+            NSLog("PhotoScope unknown --crop-rect: %@", raw)
+            return
+        }
+        if !imageViewer.cropEnabled { debugShowCrop() }
+        let crop = CropRect(rect: CGRect(x: parts[0], y: parts[1],
+                                         width: parts[2], height: parts[3]))
+        imageViewer.cropSelection = crop
+        updateCropButtons()
+        updateStatus()
+    }
+
+    /// --crop-gesture x1,y1,x2,y2[;...]：以归一化坐标连续模拟多段拖拽，验证移动 / 缩放。
+    func debugCropGesture(_ raw: String) {
+        if !imageViewer.cropEnabled { debugShowCrop() }
+        for segment in raw.split(separator: ";") {
+            let parts = segment.split(separator: ",").compactMap { Double($0) }
+            guard parts.count == 4 else { continue }
+            let result = imageViewer.debugSimulateCropGesture(
+                start: CGPoint(x: parts[0], y: parts[1]),
+                end: CGPoint(x: parts[2], y: parts[3]))
+            print("CROPGESTURE \(segment) -> \(result.summary())")
+        }
+        updateCropButtons()
+        updateStatus()
+    }
+
+    func debugDumpCrop() {
+        let crop = imageViewer.cropSelection
+        print(String(format: "CROP mode=%d view=%@ selection=%.3f,%.3f,%.3f,%.3f empty=%d source=%.0fx%.0f busy=%d",
+                     imageViewer.cropEnabled ? 1 : 0, viewMode.rawValue,
+                     crop.rect.minX, crop.rect.minY, crop.rect.width, crop.rect.height,
+                     crop.isEmpty ? 1 : 0,
+                     imageViewer.cropSourcePixelSize?.width ?? 0,
+                     imageViewer.cropSourcePixelSize?.height ?? 0,
+                     cropSaveBusy ? 1 : 0))
+        print(imageViewer.debugCropOverlayText)
+    }
+
+    /// --save-crop <path>：不弹保存面板，直接按路径的扩展名导出当前选区。
+    func debugSaveCrop(_ path: String) {
+        guard let item = currentItem else { return }
+        let url = URL(fileURLWithPath: path)
+        performCropExport(item: item, cropRect: imageViewer.cropSelection,
+                          format: CropFormat.from(url), to: url,
+                          quality: JPEGExporter.preferredQuality)
+    }
+
+    func debugShowOCR() { recognizeText(nil) }
+
+    func debugDumpOCR() {
+        let text = ocrController?.debugText ?? ""
+        print("OCR visible=\(ocrController?.isVisible ?? false ? 1 : 0) busy=\(ocrBusy ? 1 : 0) "
+              + "chars=\(text.count) state=\(ocrController?.debugState ?? "none")")
+        for line in text.split(separator: "\n").prefix(12) { print("OCRLINE \(line)") }
     }
 
     // MARK: - 主菜单入口（与右键菜单共用同一套处理）
@@ -854,6 +1591,63 @@ final class MainWindowController: NSWindowController,
     @objc func switchToGridView(_ sender: Any?) { applyViewMode(.grid, persist: true) }
     @objc func switchToSingleView(_ sender: Any?) { applyViewMode(.single, persist: true) }
     @objc func switchToCompareView(_ sender: Any?) { applyViewMode(.compare, persist: true) }
+
+    // MARK: - 界面风格（深色 / 浅色）
+
+    @objc func toggleBackground(_ sender: Any?) {
+        setBackground(ViewerBackground.current.other)
+    }
+
+    @objc func useDarkBackground(_ sender: Any?) { setBackground(.dark) }
+
+    @objc func useGrayBackground(_ sender: Any?) { setBackground(.gray) }
+
+    private func setBackground(_ background: ViewerBackground) {
+        guard background != ViewerBackground.current else { return }
+        ViewerBackground.current = background
+        updateBackgroundButton()
+        statusNote = "界面风格：\(background.title)"
+        updateStatus()
+    }
+
+    /// 自动化诊断：--background dark|gray|light，启动时无交互切换。
+    func debugSetBackground(_ raw: String) {
+        let normalized = raw == "light" ? "gray" : raw
+        guard let background = ViewerBackground(rawValue: normalized) else { return }
+        ViewerBackground.current = background
+        updateBackgroundButton()
+    }
+
+    func debugDumpBackground() {
+        let theme = ViewerBackground.current
+        print("BACKGROUND mode=\(theme.rawValue) appearance=\(theme.appearance.name.rawValue) "
+              + "window=\(hex(theme.windowBackground)) canvas=\(hex(theme.canvas)) "
+              + "pane=\(hex(theme.pane)) thumb=\(hex(theme.thumbCell))")
+    }
+
+    private func hex(_ color: NSColor) -> String {
+        let c = color.usingColorSpace(.deviceRGB) ?? color
+        return String(format: "#%02X%02X%02X",
+                      Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+    }
+
+    private func updateBackgroundButton() {
+        let current = ViewerBackground.current
+        backgroundButton?.image = NSImage(systemSymbolName: current.iconName,
+                                          accessibilityDescription: "切换深色 / 浅色风格")
+        backgroundButton?.contentTintColor = current == .gray
+            ? ViewModeControl.accent : .secondaryLabelColor
+        backgroundButton?.toolTip = "当前：\(current.title)，点击切换为\(current.other.title)（⌥⌘B）"
+    }
+
+    // MARK: - 设置面板
+
+    /// 应用菜单「设置…」⌘, / 标题栏齿轮：界面风格与高德 API Key 统一在这里管理。
+    @objc func showSettings(_ sender: Any?) {
+        if settingsController == nil { settingsController = SettingsWindowController() }
+        settingsController?.showWindow(nil)
+        settingsController?.window?.makeKeyAndOrderFront(nil)
+    }
 
     // MARK: - 工具栏 / 菜单动作
 
@@ -918,6 +1712,11 @@ final class MainWindowController: NSWindowController,
 
     func debugMapHTML() { mapController?.debugDumpHTML() }
 
+    /// 自动化诊断：触发目录地图中某个标注的信息窗体。
+    func debugClickMapMarker(_ index: Int) { mapController?.debugClickMarker(at: index) }
+
+    func debugDumpMapInfoWindow() { mapController?.debugDumpInfoWindow() }
+
     func infoPanelDidClose() {
         updateToolbarState()
     }
@@ -926,6 +1725,52 @@ final class MainWindowController: NSWindowController,
         guard let gps = currentMetadata?.gps, let name = currentItem?.name else { return }
         if mapController == nil { mapController = MapWindowController() }
         mapController?.show(location: gps, fileName: name)
+    }
+
+    /// 把当前目录下所有含 GPS 的照片一次性标注到地图。
+    /// 逐张读 EXIF 放在后台线程，结果用 token 防串台；不写任何文件。
+    @objc func showDirectoryMap(_ sender: Any?) {
+        guard let directory = currentDirectory, !items.isEmpty else {
+            showWarning("没有可显示的照片", "请先在左侧选择一个包含照片的目录。")
+            return
+        }
+        let snapshot = items
+        let token = UUID()
+        mapScanToken = token
+        statusLabel.stringValue = "正在读取 \(snapshot.count) 张照片的 GPS 信息…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let points = MapPointCollector.collect(items: snapshot)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.mapScanToken == token else { return }
+                self.updateStatus()
+                guard !points.isEmpty else {
+                    self.showWarning("没有找到 GPS 信息",
+                                     "「\(directory.lastPathComponent)」的 \(snapshot.count) 个文件中，"
+                                     + "没有读到 EXIF / XMP 里的拍摄坐标。\n"
+                                     + "可先用「轨迹写入 GPS」按拍摄时间补写坐标。")
+                    return
+                }
+                if self.mapController == nil { self.mapController = MapWindowController() }
+                self.mapController?.show(points: points, directoryName: directory.lastPathComponent)
+                self.statusNote = "目录坐标地图：\(points.count)/\(snapshot.count) 张含 GPS"
+                self.updateStatus()
+            }
+        }
+    }
+
+    /// 自动化诊断：--dump-map-points，打印当前目录收集到的坐标点。
+    func debugDumpMapPoints() {
+        let snapshot = items
+        DispatchQueue.global(qos: .userInitiated).async {
+            let points = MapPointCollector.collect(items: snapshot)
+            print("MAPPOINTS total=\(snapshot.count) withGPS=\(points.count)")
+            for point in points.prefix(8) {
+                print("MAPPOINT \(point.fileName) wgs=\(point.wgsText) gcj=\(point.gcjText)")
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.mapController?.debugDumpPoints()
+            }
+        }
     }
 
     // MARK: - 轨迹匹配写入 GPS
@@ -1074,6 +1919,36 @@ final class MainWindowController: NSWindowController,
     }
 
     /// --view-mode grid|single|compare：启动即切换视图，不写入用户偏好。
+    /// 深色 / 浅色风格切换时状态栏底色刷新，滑杆轨道色无需重取（静态强调色）。
+    @objc private func gridSizeChanged(_ notification: Notification) {
+        let size = GridThumbnailSize.current
+        sizeControl.setSize(size)
+        gridView.apply(size: size)
+    }
+
+    /// --grid-size <px>：诊断用，直接改视图与滑杆，不写用户偏好。
+    func debugSetGridSize(_ raw: String) {
+        guard let value = Double(raw) else {
+            NSLog("PhotoScope unknown --grid-size: %@", raw)
+            return
+        }
+        let size = GridThumbnailSize(width: CGFloat(value))
+        sizeControl.setSize(size)
+        gridView.apply(size: size)
+        NSLog("PhotoScope --grid-size -> %@", size.statusText)
+    }
+
+    /// --dump-grid-size：打印当前滑杆值、单元尺寸、列数与可见性。
+    func debugDumpGridSize() {
+        let size = sizeControl.currentSize
+        print(String(format: "GRIDSIZE width=%.0f cellHeight=%.0f thumb=%.0fx%.0f columns=%d visible=%d slider=%.0f pref=%.0f",
+                     size.width, size.cellHeight, size.thumbWidth, size.thumbHeight,
+                     size.columns(forWidth: gridView.bounds.width,
+                                  spacing: PhotoGridView.spacing, inset: PhotoGridView.inset),
+                     sizeControl.isHidden ? 0 : 1,
+                     size.width, GridThumbnailSize.current.width))
+    }
+
     func debugSetViewMode(_ raw: String) {
         guard let mode = ViewMode(rawValue: raw) else {
             NSLog("PhotoScope unknown --view-mode: %@", raw)

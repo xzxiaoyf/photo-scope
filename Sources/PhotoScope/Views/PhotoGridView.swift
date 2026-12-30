@@ -11,17 +11,18 @@ final class PhotoGridView: NSView, NSCollectionViewDataSource, NSCollectionViewD
     var onActivate: ((Int) -> Void)?
     var onContextAction: ((ThumbnailContextAction, [Int]) -> Void)?
 
-    static let itemWidth: CGFloat = 168
-    static let itemHeight: CGFloat = 188
+    static var itemWidth: CGFloat { GridThumbnailSize.current.width }
+    static var itemHeight: CGFloat { GridThumbnailSize.current.cellHeight }
     static let spacing: CGFloat = 10
     static let inset: CGFloat = 12
 
     /// 纯计算：给定可用宽度能排下几列（自检与布局说明共用）。
     static func columns(forWidth width: CGFloat) -> Int {
-        guard width > 0 else { return 1 }
-        let usable = width - inset * 2 + spacing
-        return max(1, Int(floor(usable / (itemWidth + spacing))))
+        GridThumbnailSize.current.columns(forWidth: width, spacing: spacing, inset: inset)
     }
+
+    /// 当前滑杆尺寸；拖动时由通知同步，不重新解码缩略图。
+    private var size = GridThumbnailSize.current
 
     private let scrollView = NSScrollView()
     private let collectionView = GridCollectionView()
@@ -40,7 +41,7 @@ final class PhotoGridView: NSView, NSCollectionViewDataSource, NSCollectionViewD
 
     private func setupViews() {
         flowLayout.scrollDirection = .vertical
-        flowLayout.itemSize = NSSize(width: Self.itemWidth, height: Self.itemHeight)
+        flowLayout.itemSize = size.itemSize
         flowLayout.minimumInteritemSpacing = Self.spacing
         flowLayout.minimumLineSpacing = Self.spacing
         flowLayout.sectionInset = NSEdgeInsets(top: Self.inset, left: Self.inset,
@@ -72,7 +73,43 @@ final class PhotoGridView: NSView, NSCollectionViewDataSource, NSCollectionViewD
             scrollView.topAnchor.constraint(equalTo: topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(backgroundChanged(_:)),
+            name: ViewerBackground.didChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(sizeChanged(_:)),
+            name: GridThumbnailSize.didChangeNotification, object: nil)
     }
+
+    @objc private func backgroundChanged(_ notification: Notification) {
+        applyThumbnailBackground()
+    }
+
+    /// 滑杆变化：只更新布局与可见单元的子视图 frame，缩略图缓存与摘要索引全部复用。
+    @objc private func sizeChanged(_ notification: Notification) {
+        apply(size: GridThumbnailSize.current)
+    }
+
+    func apply(size newSize: GridThumbnailSize) {
+        guard newSize != size else { return }
+        size = newSize
+        flowLayout.itemSize = newSize.itemSize
+        flowLayout.invalidateLayout()
+        for item in collectionView.visibleItems() {
+            (item as? GridPhotoItem)?.apply(size: newSize)
+        }
+        collectionView.layoutSubtreeIfNeeded()
+        syncDocumentSize()
+    }
+
+    private func applyThumbnailBackground() {
+        let color = ViewerBackground.current.thumbCell.cgColor
+        for item in collectionView.visibleItems() {
+            (item as? GridPhotoItem)?.applyCellBackground(color)
+        }
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     override func layout() {
         super.layout()
@@ -81,7 +118,7 @@ final class PhotoGridView: NSView, NSCollectionViewDataSource, NSCollectionViewD
 
     /// 垂直滚动时 documentView 的高度必须等于内容高度，宽度跟随可视区以决定列数。
     private func syncDocumentSize() {
-        let width = max(scrollView.contentSize.width, Self.itemWidth + Self.inset * 2)
+        let width = max(scrollView.contentSize.width, size.width + Self.inset * 2)
         let height = max(flowLayout.collectionViewContentSize.height, scrollView.contentSize.height)
         let current = collectionView.frame.size
         if abs(current.width - width) > 0.5 || abs(current.height - height) > 0.5 {
@@ -127,6 +164,13 @@ final class PhotoGridView: NSView, NSCollectionViewDataSource, NSCollectionViewD
         collectionView.reloadItems(at: Set(paths))
     }
 
+    /// 初选分析完成 / 复位后，只刷新可见单元的角标，不重新解码缩略图。
+    func refreshCullingBadges() {
+        for item in collectionView.visibleItems() {
+            (item as? GridPhotoItem)?.refreshCullingBadge()
+        }
+    }
+
     // MARK: - 右键菜单
 
     private func buildContextMenu(for event: NSEvent) -> NSMenu? {
@@ -170,6 +214,8 @@ final class PhotoGridView: NSView, NSCollectionViewDataSource, NSCollectionViewD
         }
         guard items.indices.contains(indexPath.item) else { return cell }
         let item = items[indexPath.item]
+        // 复用单元可能仍是旧尺寸的 frame，先按当前滑杆值重排。
+        cell.apply(size: size)
         cell.configure(with: item, image: ThumbnailCache.shared.cached(item.url))
 
         ThumbnailCache.shared.image(for: item) { [weak cell] image in
@@ -221,37 +267,33 @@ private final class GridPhotoItem: NSCollectionViewItem {
     private let nameLabel = NSTextField(labelWithString: "")
     private var infoLabels: [NSTextField] = []
     private let badge = NSTextField(labelWithString: "")
+    private var isVideo = false
 
     var currentURL: URL?
 
     override func loadView() {
-        let container = NSView(frame: NSRect(x: 0, y: 0,
-                                             width: PhotoGridView.itemWidth,
-                                             height: PhotoGridView.itemHeight))
+        let size = GridThumbnailSize.current
+        let container = NSView(frame: NSRect(origin: .zero, size: size.itemSize))
         container.wantsLayer = true
         container.layer?.cornerRadius = 4
         self.view = container
 
-        let width = PhotoGridView.itemWidth - 16
-        thumbnailView.frame = NSRect(x: 8, y: 76, width: width, height: 104)
         thumbnailView.imageScaling = .scaleProportionallyUpOrDown
         thumbnailView.imageAlignment = .alignCenter
         thumbnailView.wantsLayer = true
         thumbnailView.layer?.cornerRadius = 3
         thumbnailView.layer?.masksToBounds = true
-        thumbnailView.layer?.backgroundColor = NSColor(calibratedWhite: 0.19, alpha: 1).cgColor
+        thumbnailView.layer?.backgroundColor = ViewerBackground.current.thumbCell.cgColor
         container.addSubview(thumbnailView)
 
-        nameLabel.frame = NSRect(x: 8, y: 58, width: width, height: 15)
         nameLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         nameLabel.textColor = .labelColor
         nameLabel.alignment = .left
         nameLabel.lineBreakMode = .byTruncatingMiddle
         container.addSubview(nameLabel)
 
-        for row in 0..<4 {
+        for _ in 0..<4 {
             let label = NSTextField(labelWithString: "")
-            label.frame = NSRect(x: 8, y: 44 - CGFloat(row) * 12, width: width, height: 11)
             label.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .regular)
             label.textColor = .secondaryLabelColor
             label.lineBreakMode = .byTruncatingTail
@@ -259,7 +301,6 @@ private final class GridPhotoItem: NSCollectionViewItem {
             infoLabels.append(label)
         }
 
-        badge.frame = NSRect(x: width - 22, y: 164, width: 30, height: 14)
         badge.font = NSFont.boldSystemFont(ofSize: 9)
         badge.textColor = .white
         badge.alignment = .center
@@ -268,30 +309,50 @@ private final class GridPhotoItem: NSCollectionViewItem {
         badge.layer?.cornerRadius = 3
         badge.isHidden = true
         container.addSubview(badge)
+
+        apply(size: size)
+    }
+
+    /// 滑杆调整后按新尺寸重排子视图；文字区高度与字号固定，只改宽度与缩略图高度。
+    func apply(size: GridThumbnailSize) {
+        let width = size.thumbWidth
+        thumbnailView.frame = size.thumbFrame
+        nameLabel.frame = NSRect(x: GridThumbnailSize.horizontalPadding, y: 58,
+                                 width: width, height: 15)
+        for (row, label) in infoLabels.enumerated() {
+            label.frame = NSRect(x: GridThumbnailSize.horizontalPadding,
+                                 y: 44 - CGFloat(row) * 12, width: width, height: 11)
+        }
+        badge.frame = NSRect(x: size.width - GridThumbnailSize.horizontalPadding - CullingBadge.width,
+                             y: GridThumbnailSize.textAreaHeight + size.thumbHeight - 16,
+                             width: CullingBadge.width, height: 14)
     }
 
     override var isSelected: Bool {
         didSet { updateHighlight() }
     }
 
+    func applyCellBackground(_ color: CGColor) {
+        thumbnailView.layer?.backgroundColor = color
+    }
+
     func configure(with item: MediaItem, image: NSImage?) {
+        applyCellBackground(ViewerBackground.current.thumbCell.cgColor)
         currentURL = item.url
+        isVideo = item.isVideo
         nameLabel.stringValue = item.name
         nameLabel.toolTip = item.name
-        let turns = RotationStore.quarterTurns(for: item.url)
-        if item.isVideo {
-            badge.stringValue = "视频"
-            badge.isHidden = false
-        } else if turns != 0 {
-            badge.stringValue = "\(turns * 90)°"
-            badge.isHidden = false
-        } else {
-            badge.isHidden = true
-        }
+        refreshCullingBadge()
         thumbnailView.image = image ?? NSImage(systemSymbolName: item.isVideo ? "film" : "photo",
                                                accessibilityDescription: nil)
         infoLabels.forEach { $0.stringValue = "" }
         updateHighlight()
+    }
+
+    func refreshCullingBadge() {
+        guard let url = currentURL else { return }
+        CullingBadge.apply(badge, url: url, isVideo: isVideo,
+                           turns: RotationStore.quarterTurns(for: url))
     }
 
     func setThumbnail(_ image: NSImage?) {

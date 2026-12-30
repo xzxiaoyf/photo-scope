@@ -38,7 +38,10 @@ final class ViewModeControl: NSView {
         wantsLayer = true
         layer?.cornerRadius = 5
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.borderColor = ViewerBackground.current.separator.cgColor
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appearanceChanged(_:)),
+            name: ViewerBackground.didChangeNotification, object: nil)
 
         let segmentWidth: CGFloat = 32
         for (index, mode) in Self.modes.enumerated() {
@@ -65,8 +68,20 @@ final class ViewModeControl: NSView {
         if notify { onChange?(mode) }
     }
 
+    /// 深色 / 浅色风格切换：静态 CGColor 与自绘图标的标签色都要重取。
+    func refreshAppearance() {
+        layer?.borderColor = ViewerBackground.current.separator.cgColor
+        updateSegments()
+    }
+
+    @objc private func appearanceChanged(_ notification: Notification) {
+        refreshAppearance()
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
     private func updateSegments() {
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        layer?.backgroundColor = ViewerBackground.current.controlBackground.cgColor
         for (index, button) in buttons.enumerated() {
             guard let mode = Self.mode(at: index) else { continue }
             let isOn = mode == selected
@@ -88,7 +103,7 @@ final class ViewModeControl: NSView {
 
     static func icon(for mode: ViewMode, highlighted: Bool) -> NSImage {
         let size = NSSize(width: 26, height: 20)
-        let color = highlighted ? accent : NSColor.secondaryLabelColor
+        let color = highlighted ? accent : ViewerBackground.current.iconTint
         let image = NSImage(size: size, flipped: false) { _ in
             color.setFill()
             switch mode {

@@ -8,7 +8,10 @@ import UniformTypeIdentifiers
 enum SelfTest {
 
     static func run(directory: String?) -> Int32 {
-        let root = URL(fileURLWithPath: directory ?? "/Volumes/machack2/download/test-photo")
+        let root = URL(fileURLWithPath: directory
+                       ?? firstExistingPath(["/Volumes/machack2/download/photo_images/test-photo",
+                                            "/Volumes/machack2/download/test-photo"])
+                       ?? "/Volumes/machack2/download/test-photo")
         print("=== PhotoScope 自检 ===")
         print("目录: \(root.path)")
 
@@ -57,6 +60,148 @@ enum SelfTest {
                                                  fileName: "a.jpg", source: "EXIF GPS")
         check(offline.contains("lbs.amap.com") && offline.contains("photoscope.local"),
               "离线卡片包含高德申请指引与域名白名单说明")
+
+        // 1.8 目录坐标地图（多点标注）：HTML 结构与注入安全
+        let p1 = MapPoint(fileName: "O'Brien </script><b>.jpg",
+                          gps: GPSLocation(latitude: 34.2312667, longitude: 117.160083,
+                                           altitude: 42.5, source: "EXIF GPS"))
+        let p2 = MapPoint(fileName: "DSC08035.JPG",
+                          gps: GPSLocation(latitude: 34.227386, longitude: 117.161217,
+                                           altitude: nil, source: "EXIF GPS"))
+        let p3 = MapPoint(fileName: "Tokyo.MOV",
+                          gps: GPSLocation(latitude: 35.6895, longitude: 139.6917,
+                                           altitude: nil, source: "XMP"))
+        let points = [p1, p2, p3]
+        let multi = AMapHTMLBuilder.onlineMultiHTML(key: "DUMMY_KEY", securityCode: "DUMMY_CODE",
+                                                    points: points, directoryName: "20261004")
+        check(multi.contains("webapi.amap.com/maps?v=2.0&key=") && multi.contains("callback=onAMapLoaded"),
+              "目录地图使用高德 JS API 2.0 与异步回调")
+        check(multi.contains("_AMapSecurityConfig") && multi.contains("DUMMY_CODE"),
+              "目录地图安全密钥在 SDK 之前配置")
+        check(multi.contains("var __points = ["), "目录地图注入 JSON 坐标数组")
+        check(multi.contains("setFitView") && multi.contains("AMap.Marker") && multi.contains("AMap.InfoWindow"),
+              "目录地图自动缩放至全部标注并提供信息窗体")
+        check(multi.contains("34.2312667") || multi.contains("117.160083"),
+              "目录地图含 GCJ-02 坐标文本")
+        check(multi.contains("O'Brien") && multi.contains("<\\/script>") && !multi.contains("</script><b>"),
+              "文件名里的 </script> 被转义，不会提前闭合脚本")
+        check(!multi.localizedCaseInsensitiveContains("map.qq.com") && !multi.contains("TMap."),
+              "目录地图仍仅使用高德底图")
+        let multiOffline = AMapHTMLBuilder.offlineMultiHTML(points: points, directoryName: "20261004")
+        check(multiOffline.contains("O'Brien") && multiOffline.contains("&lt;b&gt;"),
+              "离线目录卡片转义文件名尖括号")
+        check(multiOffline.contains("3") && multiOffline.contains("GCJ-02")
+              && multiOffline.contains("lbs.amap.com"),
+              "离线目录卡片列出点数、坐标系与申请指引")
+        check(multiOffline.contains("Tokyo.MOV"), "离线目录卡片列出全部照片")
+
+        // 1.9 深色 / 灰色背景与滚轮缩放纯逻辑
+        check(ViewerBackground(rawValue: "dark") == .dark && ViewerBackground(rawValue: "gray") == .gray,
+              "背景主题可由偏好字符串还原")
+        check(ViewerBackground.dark.other == .gray && ViewerBackground.gray.other == .dark,
+              "深色 / 灰色互为切换目标")
+        check(ViewerBackground.gray.canvas.usingColorSpace(.deviceRGB)!.redComponent
+              > ViewerBackground.dark.canvas.usingColorSpace(.deviceRGB)!.redComponent,
+              "灰色画布比深色画布更亮")
+        check(ViewerBackground.gray.placeholderText.usingColorSpace(.deviceRGB)!.redComponent
+              < ViewerBackground.gray.canvas.usingColorSpace(.deviceRGB)!.redComponent,
+              "灰底配深色提示文字")
+        check(ImageViewer.wheelZoomFactor(deltaY: 3, precise: false) > 1.0
+              && ImageViewer.wheelZoomFactor(deltaY: -3, precise: false) < 1.0,
+              "滚轮上滚放大 / 下滚缩小")
+        check(ImageViewer.wheelZoomFactor(deltaY: 100, precise: false) <= 1.18
+              && ImageViewer.wheelZoomFactor(deltaY: -100, precise: true) >= 0.85,
+              "单步缩放倍率有上下限，避免跳变")
+        let panned = ImageViewer.panOrigin(NSPoint(x: 100, y: 100), windowDelta: NSPoint(x: 20, y: -10))
+        check(panned.x == 80 && panned.y == 110, "按住图片拖拽换算为裁剪视图平移")
+
+        // 1.10 目录坐标收集：坐标系换算、坐标范围
+        check(abs(p1.gcjLatitude - p1.wgsLatitude) > 0.0001, "MapPoint 完成 WGS-84 → GCJ-02 换算")
+        check(p3.gcjLatitude == p3.wgsLatitude, "境外 MapPoint 坐标不偏移")
+        check(p1.altitudeText == "海拔 42.5 m" && p2.altitudeText == nil, "MapPoint 海拔格式")
+        if let bounds = MapPointCollector.bounds(of: points) {
+            check(bounds.minLat <= p2.gcjLatitude && bounds.maxLat >= p3.gcjLatitude
+                  && bounds.minLng <= p1.gcjLongitude && bounds.maxLng >= p3.gcjLongitude,
+                  "目录坐标范围计算正确")
+        } else { check(false, "目录坐标范围计算正确") }
+        check(MapPointCollector.bounds(of: []) == nil, "空目录坐标范围为空")
+
+        // 1.11 合成 NSEvent 验证滚轮缩放与拖拽平移的真实链路
+        let viewer = ImageViewer(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        viewer.layoutSubtreeIfNeeded()
+        if let probe = makeStripImage() {
+            viewer.setImage(NSImage(cgImage: probe, size: NSSize(width: 400, height: 300)))
+            let fit = viewer.debugMagnification
+            let zoomed = viewer.debugSimulateWheel(deltaY: 3)
+            check(fit > 0.1 && zoomed > fit * 1.05,
+                  "滚轮事件经 ZoomScrollView 触发以指针为锚点的放大")
+            check(viewer.mode == .manual, "滚轮缩放后退出「适合窗口」模式")
+            let shrunk = viewer.debugSimulateWheel(deltaY: -3)
+            check(shrunk < zoomed, "反向滚轮缩小")
+            let before = viewer.debugClipOrigin
+            let after = viewer.debugSimulatePan(dx: 20, dy: 10)
+            check(after != before, "按住图片拖拽平移裁剪视图")
+        } else {
+            check(false, "可生成滚轮 / 拖拽测试图")
+        }
+
+        // 1.12 界面风格：整窗外观（NSApp.appearance）与语义色
+        check(ViewerBackground.dark.appearance.name == .darkAqua
+              && ViewerBackground.gray.appearance.name == .aqua,
+              "深色风格用 darkAqua、浅色风格用 aqua（整窗切换）")
+        check(ViewerBackground.gray.title == "浅色风格" && ViewerBackground.dark.title == "深色风格",
+              "风格菜单文案")
+        check(ViewerBackground.gray.windowBackground.usingColorSpace(.deviceRGB)!.redComponent
+              > ViewerBackground.dark.windowBackground.usingColorSpace(.deviceRGB)!.redComponent,
+              "浅色风格的窗口/状态栏底色更亮")
+        check(ViewerBackground.gray.thumbCell.usingColorSpace(.deviceRGB)!.redComponent > 0.8,
+              "浅色风格缩略图留白为浅灰白（非纯白、非中灰）")
+        check(ViewerBackground.dark.iconName != ViewerBackground.gray.iconName,
+              "标题栏风格按钮随风格换图标")
+
+        // 1.13 设置面板与高德凭据（只读偏好，不写入任何 Key）
+        check(AMapCredentials.keyDefaultsKey == "PhotoScope.amapKey"
+              && AMapCredentials.secretDefaultsKey == "PhotoScope.amapSecurityCode",
+              "凭据沿用原有偏好键，升级不丢用户 Key")
+        check(AMapCredentials.configuredKey == nil
+              || AMapCredentials.configuredKey == AMapCredentials.key,
+              "configuredKey 只做有效性校验，不改写原值")
+        check(AMapCredentials.statusText == "已配置" || AMapCredentials.statusText == "未配置",
+              "设置面板状态文本可判定")
+        check(AMapCredentials.didChangeNotification.rawValue == "PhotoScope.amapCredentialsDidChange",
+              "凭据变更通知名")
+        check(SettingsWindowController.openRequestNotification.rawValue
+              == "PhotoScope.openSettingsRequested", "设置面板打开请求通知名")
+        let settingsOffline = AMapHTMLBuilder.offlineHTML(wgsLatitude: 34, wgsLongitude: 117,
+                                                         gcjLatitude: 34.001, gcjLongitude: 117.005,
+                                                         fileName: "a.jpg", source: "EXIF GPS")
+        check(settingsOffline.contains("设置…") && !settingsOffline.contains("请在上方填入")
+              && !settingsOffline.contains("点击「应用」"),
+              "地图离线卡片引导到设置面板，不再提示窗口内输入 Key")
+        check(multi.contains("设置…") && !multi.contains("请在上方填入"),
+              "地图超时兜底同样指向设置面板")
+
+        // 1.14 目录坐标点击标注：1.8.1 去掉缩图，只显示坐标等文本信息（打开更快）
+        check(multi.contains("__debugClickMarker") && multi.contains("function openAt"),
+              "标注点击链路可自动化验证")
+        check(multi.contains("esc(p.name)") && multi.contains("esc(p.wgs)")
+              && multi.contains("esc(p.gcj)") && multi.contains("p.src")
+              && multi.contains("p.alt"),
+              "信息窗体保留序号/文件名/两套坐标/来源/海拔且做 HTML 转义")
+        check(multi.contains("\"wgs\"") && multi.contains("\"gcj\"") && multi.contains("\"src\""),
+              "坐标 JSON 仍含 WGS-84 / GCJ-02 / 来源文本")
+        check(!multi.contains("pthumb") && !multi.contains("p.thumb")
+              && !multi.contains("data:image/jpeg;base64,") && !multi.contains("\"thumb\""),
+              "在线目录地图不再解码或注入照片缩图")
+        check(multi.contains("点击标注查看文件名与坐标"),
+              "图例引导点击标注查看坐标信息")
+        let cleanOffline = AMapHTMLBuilder.offlineMultiHTML(points: points, directoryName: "d")
+        check(cleanOffline.contains("WGS-84") && cleanOffline.contains("GCJ-02")
+              && cleanOffline.contains("Tokyo.MOV"),
+              "离线清单仍逐条列出文件名与两套坐标")
+        check(!cleanOffline.contains("rowthumb") && !cleanOffline.contains("data:image/jpeg;base64,"),
+              "离线清单不再附带照片缩图")
+        check(MapPointCollector.collect(items: []).isEmpty, "空目录坐标收集结果为空")
 
         // 1.6 JPG 导出质量设置
         check(JPEGExporter.clamped(2.0) == 1.0, "质量上限约束为 100%")
@@ -226,8 +371,19 @@ enum SelfTest {
         check(pairEmpty.left == nil && pairEmpty.right == nil, "空目录不产生并排索引")
         check(CompareSide.allCases.count == 2 && CompareSide.left.other == .right,
               "并排活动侧可互相切换")
-        check(PhotoGridView.columns(forWidth: 900) >= 4
-              && PhotoGridView.columns(forWidth: 200) == 1, "网格列数随宽度自适应")
+        // 用户可能把滑杆偏好设成 276px 之类的大尺寸，直接断言 PhotoGridView.columns
+        // 会随偏好漂移；这里用默认尺寸验证几何，再单独核对视图确实读当前偏好。
+        let defaultGrid = GridThumbnailSize(width: GridThumbnailSize.defaultWidth)
+        check(defaultGrid.columns(forWidth: 900, spacing: PhotoGridView.spacing,
+                                  inset: PhotoGridView.inset) >= 4
+              && defaultGrid.columns(forWidth: 200, spacing: PhotoGridView.spacing,
+                                     inset: PhotoGridView.inset) == 1,
+              "网格列数随宽度自适应（默认缩图尺寸）")
+        check(PhotoGridView.columns(forWidth: 900)
+              == GridThumbnailSize.current.columns(forWidth: 900,
+                                                   spacing: PhotoGridView.spacing,
+                                                   inset: PhotoGridView.inset),
+              "PhotoGridView 列数使用当前记住的缩图尺寸")
         check(MediaSummaryIndex.formatDate("2024:01:02 03:04:05") == "2024-01-02 03:04",
               "网格简要信息把 EXIF 日期转为可读格式")
         let exposure = MediaSummaryIndex.formatExposure(iso: [100], aperture: 6.3,
@@ -236,6 +392,413 @@ enum SelfTest {
               && exposure?.contains("50mm") == true, "网格曝光摘要含 ISO / 光圈 / 焦距")
         check(MediaSummary(date: "a", model: "b", lens: "c", exposure: "d").lines.count == 4,
               "网格每格最多 4 行简要 EXIF")
+
+        // 1.10b 网格缩略图尺寸滑杆（1.8.2）
+        let gridDefault = GridThumbnailSize()
+        check(gridDefault.width == 168 && gridDefault.thumbWidth == 152
+              && gridDefault.thumbHeight == 104 && gridDefault.cellHeight == 188,
+              "默认缩图尺寸与 1.8.1 静态布局一致（单元 168×188，缩图 152×104）")
+        check(gridDefault.thumbFrame == NSRect(x: 8, y: 76, width: 152, height: 104)
+              && gridDefault.badgeFrame.origin.x == 130 && gridDefault.badgeFrame.origin.y == 164,
+              "默认缩图 / 角标 frame 保持原像素位置")
+        check(GridThumbnailSize.clamped(20) == 96 && GridThumbnailSize.clamped(999) == 320
+              && GridThumbnailSize.clamped(169) == 168
+              && GridThumbnailSize.clamped(.nan) == 168,
+              "滑杆值夹到 96–320、对齐 4px 且非法值回退默认")
+        let smallGrid = GridThumbnailSize(width: 96)
+        let largeGrid = GridThumbnailSize(width: 320)
+        check(smallGrid.thumbHeight < gridDefault.thumbHeight
+              && largeGrid.thumbHeight > gridDefault.thumbHeight
+              && smallGrid.cellHeight < largeGrid.cellHeight,
+              "缩图高度与单元高度随滑杆单调变化")
+        check(largeGrid.columns(forWidth: 900) < gridDefault.columns(forWidth: 900)
+              && smallGrid.columns(forWidth: 900) > gridDefault.columns(forWidth: 900)
+              && largeGrid.columns(forWidth: 100) == 1,
+              "放大缩图减少列数、缩小缩图增加列数、极窄宽度至少 1 列")
+        check(GridThumbnailSize.defaultsKey == "PhotoScope.gridThumbnailSize"
+              && GridThumbnailSize.didChangeNotification.rawValue == "PhotoScope.gridThumbnailSizeDidChange"
+              && gridDefault.statusText == "缩略图 168 px",
+              "尺寸偏好键、刷新通知与状态文案固定")
+        check(PhotoGridView.itemWidth == GridThumbnailSize.current.width
+              && PhotoGridView.itemHeight == GridThumbnailSize.current.cellHeight,
+              "网格静态尺寸入口改为读取当前滑杆值")
+        let sizeControl = ThumbnailSizeControl()
+        check(sizeControl.sliderRange.min == Double(GridThumbnailSize.minWidth)
+              && sizeControl.sliderRange.max == Double(GridThumbnailSize.maxWidth)
+              && sizeControl.sliderValue == Double(GridThumbnailSize.current.width),
+              "滑杆范围 96–320 且初值取当前偏好")
+        sizeControl.debugSet(width: 240)
+        check(sizeControl.currentSize.width == 240 && sizeControl.sliderValue == 240,
+              "可模拟拖动滑杆到指定像素值")
+
+        // 1.10c 拍照对焦点（1.8.3）：MakerNote 坐标解析、方向映射、绿框几何
+        let sonyTags: [String: Any] = [
+            "IFD0:Make": "SONY", "IFD0:Model": "ILCE-6700", "IFD0:Orientation": 1,
+            "File:ImageWidth": 6192, "File:ImageHeight": 4128,
+            "Sony:FocusLocation": "6192 4128 2883 1014",
+            "Sony:FocusFrameSize": "97 97 257"
+        ]
+        let sonyFocus = FocusPointReader.parse(sonyTags)
+        check(sonyFocus?.source == "Sony FocusLocation" && sonyFocus?.boxes.count == 1,
+              "Sony FocusLocation 解析为 1 个对焦框")
+        if let box = sonyFocus?.boxes.first?.rect {
+            check(abs(box.midX - 2883.0 / 6192.0) < 0.001
+                  && abs(box.midY - 1014.0 / 4128.0) < 0.001
+                  && abs(box.width - 97.0 / 6192.0) < 0.001
+                  && abs(box.height - 97.0 / 4128.0) < 0.001,
+                  "Sony 画幅 / 中心 / 框尺寸按整幅像素归一化")
+        } else { check(false, "Sony 对焦框非空") }
+        check(FocusPointReader.parse(["Sony:FocusLocation": "6192 4128 2883 1014"])?.boxes.first?.rect.width ?? 0 > 0,
+              "缺 FocusFrameSize 时用默认框尺寸")
+        check(FocusPointReader.parse(["File:ImageWidth": 2000, "File:ImageHeight": 1000,
+                                     "ExifIFD:SubjectArea": "1000 500 200 150"])?.source
+              == "EXIF SubjectArea", "标准 EXIF SubjectArea 兜底")
+
+        let canonTags: [String: Any] = [
+            "IFD0:Make": "Canon", "IFD0:Model": "EOS R5",
+            "Canon:AFImageWidth": 4000, "Canon:AFImageHeight": 3000,
+            "Canon:AFAreaXPositions": "0 500 -500", "Canon:AFAreaYPositions": "0 300 -300",
+            "Canon:AFAreaWidths": "100 100 100", "Canon:AFAreaHeights": "80 80 80",
+            "Canon:AFPointsInFocus": "2 0"
+        ]
+        let canonFocus = FocusPointReader.parse(canonTags)
+        check(canonFocus?.source == "Canon AFInfo" && canonFocus?.boxes.count == 1,
+              "Canon 合焦位掩码选中 1 个对焦点")
+        if let box = canonFocus?.boxes.first?.rect {
+            check(abs(box.midX - 0.625) < 0.001 && abs(box.midY - 0.4) < 0.001,
+                  "Canon 中心原点与 EOS 的 Y 轴向上已换算")
+        } else { check(false, "Canon 对焦框非空") }
+        check(FocusPointReader.bitIndexes("0 2") == [17], "16 位位掩码按低位在前解码")
+
+        let nikonTags: [String: Any] = [
+            "IFD0:Make": "NIKON CORPORATION", "IFD0:Model": "NIKON Z 8",
+            "Nikon:AFImageWidth": 1000, "Nikon:AFImageHeight": 800,
+            "Nikon:AFAreaXPosition": 250, "Nikon:AFAreaYPosition": 200,
+            "Nikon:AFAreaWidth": 100, "Nikon:AFAreaHeight": 80
+        ]
+        check(FocusPointReader.parse(nikonTags)?.source == "Nikon AFInfo2",
+              "Nikon AFInfo2 区域坐标可解析")
+        check(FocusPointReader.parse(["IFD0:Make": "Apple"]) == nil,
+              "无 MakerNote / 无 SubjectArea 时返回 nil（提示没有对焦点）")
+        check(FocusPointReader.numbers("97 97 257") == [97, 97, 257]
+              && FocusPointReader.numbers([1, 2.5]) == [1, 2.5],
+              "exiftool 空格分隔数组与 JSON 数组都能解析")
+
+        let rotated = FocusGeometry.rect(CGRect(x: 0.2, y: 0.3, width: 0.1, height: 0.2),
+                                         orientation: 6, quarterTurns: 0)
+        check(abs(rotated.minX - 0.5) < 1e-6 && abs(rotated.minY - 0.2) < 1e-6
+              && abs(rotated.width - 0.2) < 1e-6 && abs(rotated.height - 0.1) < 1e-6,
+              "EXIF 方向 6（顺时针 90°）同步旋转对焦框并交换宽高")
+        check(FocusGeometry.point(CGPoint(x: 0.25, y: 0.5), orientation: 1, quarterTurns: 1)
+              == CGPoint(x: 0.5, y: 0.25), "用户追加旋转也参与坐标映射")
+        let overlayBounds = NSRect(x: 0, y: 0, width: 1000, height: 500)
+        let overlayFrame = FocusOverlayView.frame(
+            for: FocusBox(rect: CGRect(x: 0.5, y: 0.5, width: 0.01, height: 0.01)),
+            in: overlayBounds, magnification: 0.25)
+        check(abs(FocusOverlayView.lineWidth(for: 0.25) - 10) < 0.001
+              && abs(overlayFrame.width - 104) < 0.001
+              && abs(overlayFrame.height - 104) < 0.001,
+              "绿框线宽与最小尺寸按放大倍率反向换算，屏幕上保持固定粗细")
+        check(FocusSettings.defaultsKey == "PhotoScope.showFocusPoints"
+              && FocusPointReader.arguments(for: URL(fileURLWithPath: "/tmp/a.jpg")).last == "/tmp/a.jpg"
+              && FocusPointReader.tagArguments.contains("-FocusLocation"),
+              "开关偏好键与 exiftool 参数包含对焦标签")
+
+        // 1.12 照片初选（1.8.4）：EXIF 物理事实、锐度信号、硬门槛、连拍分组、复位
+        let fakeItem = MediaItem(url: URL(fileURLWithPath: "/tmp/PhotoScopeSelfTest/DSC08474.jpg"),
+                                 kind: .image, byteCount: 1024, modifiedAt: nil)
+        let gateProps: [String: Any] = [
+            "{Exif}": [
+                "DateTimeOriginal": "2026:12:23 09:14:51",
+                "SubSecTimeOriginal": "37",
+                "ExposureTime": 0.001,          // 1/1000s，快于 1/400s 安全快门
+                "ISOSpeedRatings": [400],
+                "FocalLength": 400.0,
+                "LensModel": "FE 200-600mm"
+            ] as [String: Any],
+            "{TIFF}": ["Model": "ILCE-6700"] as [String: Any]
+        ]
+        let gateFacts = CaptureFactsReader.parse(gateProps, item: fakeItem)
+        check(gateFacts.model == "ILCE-6700" && gateFacts.shutter == 0.001
+              && gateFacts.iso == 400 && gateFacts.focalLength == 400,
+              "初选读取 EXIF 拍摄时间 / 快门 / ISO / 焦距")
+        check(gateFacts.captureDate != nil && gateFacts.subsecond == "37"
+              && CaptureFactsReader.preciseDate(gateFacts) != nil,
+              "亚秒时间可补到拍摄时间（连拍分组用）")
+        check(gateFacts.safeShutter == 1.0 / 400 && gateFacts.shakeRisk == 0
+              && gateFacts.noiseRisk == 0, "1/200s @ 400mm 无手抖风险、ISO400 无噪声风险")
+        check(CaptureFactsReader.trailingNumber(in: "DSC08474.jpg") == 8474
+              && CaptureFactsReader.trailingNumber(in: "DSC08474-1.jpeg") == 1,
+              "文件名末尾数字序号可解析")
+        var risky = gateFacts
+        risky.shutter = 1.0 / 30
+        risky.iso = 12800
+        check(risky.shakeRisk > 0.5 && risky.noiseRisk > 0.5 && risky.riskReasons.count == 2,
+              "1/30s @ 400mm 与 ISO12800 生成可解释的物理风险证据")
+        check(CaptureFactsReader.date("2026:12:23 09:14:51") != nil
+              && CaptureFactsReader.date("bad") == nil, "EXIF 日期格式解析")
+
+        check(TechnicalGate.percentile(of: [1, 2, 3, 4, 5], at: 0) == 0
+              && TechnicalGate.percentile(of: [1, 2, 3, 4, 5], at: 4) == 1
+              && TechnicalGate.percentile(of: [1, 2, 3, 4, 5], at: 2) == 0.5,
+              "批内百分位首尾与中位正确")
+        check(TechnicalGate.percentile(ofValue: 1, in: [1, 1, 1, 9]) == 1.0 / 3,
+              "并列值取平均名次")
+        check(TechnicalGate.classify(sharpness: 80, percentile: 0.9,
+                                    facts: gateFacts, measured: true).verdict == .kept,
+              "锐度高且批内靠前的照片保留")
+        check(TechnicalGate.classify(sharpness: 3, percentile: 0.02,
+                                    facts: gateFacts, measured: true).verdict == .rejected,
+              "锐度低且批内垫底才剔除")
+        check(TechnicalGate.classify(sharpness: 3, percentile: 0.8,
+                                    facts: gateFacts, measured: true).verdict == .kept,
+              "整批都糊时不会按配额误杀（保守策略）")
+        check(TechnicalGate.classify(sharpness: 0, percentile: 0,
+                                    facts: gateFacts, measured: false).verdict == .kept,
+              "无法测量锐度的视频 / 特殊格式不判废")
+
+        let t0 = CaptureFactsReader.date("2026:12:23 09:14:51")!
+        func burstFacts(_ offset: TimeInterval, _ dir: String = "/tmp/PhotoScopeSelfTest") -> CaptureFacts {
+            var f = CaptureFacts(captureDate: t0.addingTimeInterval(offset), model: "ILCE-6700",
+                                 directory: dir)
+            f.subsecond = "00"
+            return f
+        }
+        check(BurstGrouper.isSameBurst(burstFacts(0), burstFacts(1)),
+              "1 秒间隔 / 同目录 / 同机型判为同一次连拍")
+        check(!BurstGrouper.isSameBurst(burstFacts(0), burstFacts(30))
+              && !BurstGrouper.isSameBurst(burstFacts(0), burstFacts(1, "/tmp/other")),
+              "间隔过大或跨目录不并组")
+        let burstFactsArray = [burstFacts(0), burstFacts(0.5), burstFacts(1.0), burstFacts(40)]
+        let groups = BurstGrouper.groups(burstFactsArray, eligible: Set(0...3),
+                                         sharpness: [10, 90, 40, 5])
+        check(groups.count == 1 && groups[0].members.count == 3
+              && groups[0].representative == 1,
+              "连拍分组只保留 3 张成组，并选锐度最高的作为代表")
+
+        // 合成像素：上半部高频条纹、下半部纯灰，验证锐度信号与主体窗口方向。
+        let sw = 64, sh = 64
+        var stripe = [UInt8](repeating: 128, count: sw * sh)
+        for y in 0..<(sh / 2) {
+            for x in 0..<sw { stripe[y * sw + x] = (x % 2 == 0) ? 0 : 255 }
+        }
+        let full = CGRect(x: 0, y: 0, width: sw, height: sh)
+        let sharpVar = SharpnessMeter.variance(pixels: stripe, width: sw, height: sh, rect: full)
+        let flatVar = SharpnessMeter.variance(pixels: [UInt8](repeating: 128, count: sw * sh),
+                                              width: sw, height: sh, rect: full)
+        check(sharpVar > flatVar && flatVar == 0, "拉普拉斯方差区分清晰条纹与纯色块")
+        let blurred = SharpnessMeter.boxBlur(stripe, width: sw, height: sh)
+        check(SharpnessMeter.variance(pixels: blurred, width: sw, height: sh, rect: full) < sharpVar,
+              "3×3 降噪抑制高频噪声但降低响应")
+        if let stripeImage = makeSelfTestGrayImage(width: sw, height: sh, pixels: stripe) {
+            let top = SharpnessMeter.measure(stripeImage,
+                                             boxes: [CGRect(x: 0, y: 0, width: 1, height: 0.45)])
+            let bottom = SharpnessMeter.measure(stripeImage,
+                                                boxes: [CGRect(x: 0, y: 0.55, width: 1, height: 0.45)])
+            check((top?.subject ?? 0) > (bottom?.subject ?? 0) * 2
+                  && top?.hasSubjectWindow == true,
+                  "对焦点开窗落在主体时锐度明显更高（归一化坐标 y 向下）")
+            check((top?.topTiles ?? 0) > 0, "top 20% 分块不受大面积纯色背景拖累")
+        } else {
+            check(false, "可构造合成灰阶图用于锐度自检")
+        }
+
+        // 复位：临时偏好域，不污染真实用户偏好。
+        let suiteName = "PhotoScope.SelfTest.\(ProcessInfo.processInfo.processIdentifier)"
+        let tempDefaults = UserDefaults(suiteName: suiteName)!
+        tempDefaults.removePersistentDomain(forName: suiteName)
+        let previousDefaults = CullingStore.defaults
+        CullingStore.defaults = tempDefaults
+        let base = URL(fileURLWithPath: "/tmp/PhotoScopeSelfTest/rolling")
+        let urlA = base.appendingPathComponent("a.jpg")
+        let urlB = base.appendingPathComponent("b.jpg")
+        let urlC = base.appendingPathComponent("sub/c.jpg")
+        let record = CullingRecord(verdict: .pick, sharpness: 42, percentile: 0.8,
+                                   group: 0, isRepresentative: true,
+                                   reasons: ["锐度 42.0"], analyzedAt: 0)
+        CullingStore.merge([urlA.path: record, urlB.path: record, urlC.path: record])
+        check(CullingStore.count(in: base) == 3 && CullingStore.record(for: urlC)?.verdict == .pick,
+              "初选记录按目录前缀索引（含递归子目录）")
+        check(CullingBadge.style(for: urlA, isVideo: false, turns: 1)?.text == "★ 精选",
+              "精选角标优先于旋转角标")
+        check(CullingStore.reset(directory: base) == 3
+              && CullingStore.record(for: urlA) == nil
+              && CullingBadge.style(for: urlA, isVideo: false, turns: 1)?.text == "90°",
+              "复位清除同目录全部评星 / 初选信息并恢复原有角标")
+        check(CullingStore.reset(directory: base) == 0, "重复复位安全返回 0")
+        CullingStore.defaults = previousDefaults
+        tempDefaults.removePersistentDomain(forName: suiteName)
+        check(CullingStore.defaultsKey == "PhotoScope.cullingRecords"
+              && CullingSummary(total: 3, analyzed: 3, rejected: 1, groups: 1).text.contains("剔除 1"),
+              "初选偏好键与汇总文案")
+
+        // 1.13 任意裁剪 + 图片文字识别（1.8.5）：归一化几何、像素映射、EXIF 迁移、OCR 文本规整
+        check(CropFormat.allCases.map(\.rawValue) == ["jpg", "png"], "裁剪输出格式 JPG / PNG")
+        check(CropFormat.from(URL(fileURLWithPath: "/tmp/a.PNG")) == .png
+              && CropFormat.from(URL(fileURLWithPath: "/tmp/a.jpeg")) == .jpg,
+              "保存路径扩展名推断格式（大小写不敏感）")
+        check(CropGeometry.normalized(URL(fileURLWithPath: "/tmp/a.txt"), format: .png).lastPathComponent == "a.png"
+              && CropGeometry.normalized(URL(fileURLWithPath: "/tmp/a"), format: .jpg).lastPathComponent == "a.jpg",
+              "裁剪输出自动补全 / 修正扩展名")
+        let cropItem = MediaItem(url: URL(fileURLWithPath: "/tmp/DSC0001.ARW"),
+                                 kind: .image, byteCount: 0, modifiedAt: nil)
+        check(CropGeometry.suggestedName(for: cropItem, format: .jpg) == "DSC0001-crop.jpg"
+              && CropGeometry.suggestedName(for: cropItem, format: .png) == "DSC0001-crop.png",
+              "裁剪默认文件名带 -crop 后缀")
+        let clampedCrop = CropGeometry.clamped(CGRect(x: -0.2, y: 0.3, width: 1.5, height: 0.9))
+        check(abs(clampedCrop.minX) < 1e-6 && abs(clampedCrop.width - 1.0) < 1e-6
+              && abs(clampedCrop.minY - 0.3) < 1e-6 && abs(clampedCrop.height - 0.7) < 1e-6,
+              "归一化选区裁到画面内（负起点 / 超界尺寸）")
+        let reversedDrag = CropGeometry.normalized(start: CGPoint(x: 300, y: 200),
+                                                   end: CGPoint(x: 100, y: 50),
+                                                   in: CGSize(width: 400, height: 200))
+        check(abs(reversedDrag.rect.minX - 0.25) < 1e-6 && abs(reversedDrag.rect.minY - 0.25) < 1e-6
+              && abs(reversedDrag.rect.width - 0.5) < 1e-6 && abs(reversedDrag.rect.height - 0.75) < 1e-6,
+              "反向拖拽同样得到正的归一化矩形")
+        let pixelCrop = CropGeometry.pixelRect(CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5),
+                                               width: 4000, height: 3000)
+        check(pixelCrop == CGRect(x: 1000, y: 750, width: 2000, height: 1500),
+              "归一化选区换算为整数像素矩形")
+        check(CropGeometry.pixelRect(CGRect(x: 0.99, y: 0.99, width: 1.0, height: 1.0),
+                                     width: 400, height: 300) == CGRect(x: 396, y: 297, width: 4, height: 3),
+              "越界像素矩形被夹紧且至少 1×1")
+        let oriented = CropGeometry.orientedPixelSize(raw: CGSize(width: 6000, height: 4000),
+                                                       orientation: 6, quarterTurns: 0)
+        check(oriented == CGSize(width: 4000, height: 6000), "EXIF 方向 6 交换原始宽高")
+        check(CropGeometry.orientedPixelSize(raw: CGSize(width: 6000, height: 4000),
+                                             orientation: 1, quarterTurns: 1)
+              == CGSize(width: 4000, height: 6000), "用户 90° 旋转交换宽高")
+        check(CropRect(rect: CGRect(x: 0.1, y: 0.1, width: 0.001, height: 0.3)).isEmpty,
+              "过小的选区视为误点")
+        check(CropRect.full.summary().contains("裁剪"), "选区摘要文案")
+
+        if let strip = makeStripImage() {
+            let right = CropExporter.crop(strip, cropRect: CropRect(rect: CGRect(x: 0.5, y: 0, width: 0.5, height: 1)))
+            check(right?.width == 1 && right.flatMap({ pixel(of: $0, x: 0, y: 0) }).map(isGreen) == true,
+                  "裁剪右半幅得到绿色像素（CGImage 左上原点坐标系）")
+            let left = CropExporter.crop(strip, cropRect: CropRect(rect: CGRect(x: 0, y: 0, width: 0.5, height: 1)))
+            check(left.flatMap({ pixel(of: $0, x: 0, y: 0) }).map(isRed) == true,
+                  "裁剪左半幅得到红色像素")
+            check(CropExporter.crop(strip, cropRect: .empty) == nil, "空选区不执行裁剪")
+        } else { check(false, "合成条纹图可用于裁剪验证") }
+        let pngProps = CropExporter.pngProperties([
+            kCGImageDestinationLossyCompressionQuality as String: 0.9,
+            "{Exif}": ["DateTimeOriginal": "2026:12:25 10:00:00"]
+        ])
+        check(pngProps[kCGImageDestinationLossyCompressionQuality as String] == nil
+              && (pngProps["{Exif}"] as? [String: Any])?["DateTimeOriginal"] as? String == "2026:12:25 10:00:00",
+              "PNG 属性去掉有损质量键但保留 EXIF")
+        check(CropExporter.groupCount(pngProps) == 1, "元数据组数统计")
+        check(CropExportError.overwriteSource.errorDescription?.contains("相同") == true,
+              "覆盖原文件时给出明确错误")
+
+        check(OCRReader.preferredLanguages(["en-US", "fr-FR", "zh-Hans", "zh-Hant"])
+              == ["zh-Hans", "en-US"], "OCR 语言取系统支持交集，中文优先且不加载多余语言模型")
+        check(OCRReader.preferredLanguages(["fr-FR"]).isEmpty, "不支持中文时不强行设置语言")
+        check(OCRReader.isCJK("照") && OCRReader.isCJK("，") && !OCRReader.isCJK("A"),
+              "CJK 字符判定")
+        check(OCRReader.needsSpace(between: "Photo", and: "Scope")
+              && !OCRReader.needsSpace(between: "深圳", and: "湾"),
+              "英文间补空格，中文间不加空格")
+        func ocrLine(_ text: String, _ x: CGFloat, _ y: CGFloat) -> OCRLine {
+            OCRLine(text: text, confidence: 0.9,
+                    boundingBox: CGRect(x: x, y: y, width: 0.18, height: 0.05))
+        }
+        let ocrLines = [
+            ocrLine("Scope", 0.6, 0.8), ocrLine("Photo", 0.1, 0.8),
+            ocrLine("深圳", 0.5, 0.4), ocrLine("湾", 0.1, 0.4)
+        ]
+        check(OCRReader.orderedText(ocrLines) == "Photo Scope\n湾深圳",
+              "OCR 结果按从上到下、从左到右整理为可复制文本")
+        check(OCRReader.orderedText([]).isEmpty, "无识别结果时返回空文本")
+        check(OCRResult(lines: ocrLines, text: "x", pixelSize: .zero, elapsed: 0).summary.contains("4 行"),
+              "OCR 结果汇总含行数")
+
+        let overlay = CropOverlayView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        overlay.isInteractive = true
+        overlay.sourcePixelSize = CGSize(width: 4000, height: 3000)
+        let dragged = overlay.debugSimulateDrag(start: CGPoint(x: 50, y: 50),
+                                                 end: CGPoint(x: 250, y: 200))
+        // 合成事件给的是窗口坐标（y 向上），flipped 叠加层转换后 y 向下：
+        // (50,50)→(50,250)、(250,200)→(250,100)，故 minY=100/300。
+        check(abs(dragged.rect.minX - 0.125) < 1e-6 && abs(dragged.rect.minY - 1.0 / 3.0) < 1e-6
+              && abs(dragged.rect.width - 0.5) < 1e-6 && abs(dragged.rect.height - 0.5) < 1e-6,
+              "合成鼠标拖拽（窗口坐标 → flipped 视图）得到正确的归一化选区")
+        check(CropOverlayView.lineWidth(for: 2) < CropOverlayView.lineWidth(for: 0.5)
+              && CropOverlayView.fontSize(for: 2) < CropOverlayView.fontSize(for: 0.5),
+              "裁剪框线宽 / 标签按倍率反向换算保持屏幕尺寸")
+
+        // 1.8.6 选区可移动 / 缩放：八个把手、命中顺序、纯函数与真实鼠标链路
+        let hitBox = CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4)
+        let hitSize = CGSize(width: 400, height: 300)
+        check(CropHandle.allCases.count == 8 && CropHandle.topLeft.isCorner
+              && !CropHandle.left.isCorner && !CropHandle.top.isCorner,
+              "四个角把手 + 四个边中点把手")
+        let bottomRightHandle = CropGeometry.handlePoint(.bottomRight, in: hitBox)
+        let rightHandle = CropGeometry.handlePoint(.right, in: hitBox)
+        check(abs(bottomRightHandle.x - 0.6) < 1e-6 && abs(bottomRightHandle.y - 0.6) < 1e-6
+              && abs(rightHandle.x - 0.6) < 1e-6 && abs(rightHandle.y - 0.4) < 1e-6,
+              "把手位置由归一化矩形推导")
+        check(CropGeometry.hitHandle(point: CGPoint(x: 80, y: 60), rect: hitBox,
+                                     in: hitSize, tolerance: 10) == .topLeft
+              && CropGeometry.hitHandle(point: CGPoint(x: 160, y: 60), rect: hitBox,
+                                        in: hitSize, tolerance: 10) == .top
+              && CropGeometry.hitHandle(point: CGPoint(x: 200, y: 120), rect: hitBox,
+                                        in: hitSize, tolerance: 10) == nil,
+              "四角优先命中、边中点命中、框内不误判为把手")
+        let movedBox = CropGeometry.moved(hitBox, from: .zero,
+                                          to: CGPoint(x: 80, y: 30), in: hitSize)
+        check(abs(movedBox.minX - 0.4) < 1e-6 && abs(movedBox.minY - 0.3) < 1e-6
+              && abs(movedBox.width - 0.4) < 1e-6 && abs(movedBox.height - 0.4) < 1e-6,
+              "整框平移保持尺寸")
+        let stuckBox = CropGeometry.moved(hitBox, from: .zero,
+                                          to: CGPoint(x: 1000, y: -1000), in: hitSize)
+        check(abs(stuckBox.maxX - 1.0) < 1e-6 && abs(stuckBox.minY) < 1e-6
+              && abs(stuckBox.width - 0.4) < 1e-6,
+              "平移到边界时贴边停下，不越界也不缩框")
+        let grownBox = CropGeometry.resized(hitBox, handle: .bottomRight,
+                                            to: CGPoint(x: 320, y: 240),
+                                            in: hitSize, minimum: 8)
+        check(abs(grownBox.minX - 0.2) < 1e-6 && abs(grownBox.minY - 0.2) < 1e-6
+              && abs(grownBox.width - 0.6) < 1e-6 && abs(grownBox.height - 0.6) < 1e-6,
+              "拖右下角把手放大，左上角固定")
+        let edgeBox = CropGeometry.resized(hitBox, handle: .top,
+                                           to: CGPoint(x: 200, y: 30),
+                                           in: hitSize, minimum: 8)
+        check(abs(edgeBox.minX - 0.2) < 1e-6 && abs(edgeBox.width - 0.4) < 1e-6
+              && abs(edgeBox.minY - 0.1) < 1e-6 && abs(edgeBox.maxY - 0.6) < 1e-6,
+              "拖上边中点只改高度，横向与下边不动")
+        let crossedBox = CropGeometry.resized(hitBox, handle: .topLeft,
+                                              to: CGPoint(x: 400, y: 300),
+                                              in: hitSize, minimum: 8)
+        check(crossedBox.width > 0 && crossedBox.height > 0
+              && crossedBox.minX < hitBox.maxX && crossedBox.minY < hitBox.maxY
+              && crossedBox.width <= 0.021 && crossedBox.height <= 0.028,
+              "把手越过对边时钳到最小尺寸，不翻转成反向矩形")
+
+        // 同一个 overlay 上连续三次合成拖拽：框内移动 → 角把手缩放 → 框外重画。
+        // 窗口坐标 y 向上，flipped 叠加层 y = 300 - windowY。
+        let afterMove = overlay.debugSimulateDrag(start: CGPoint(x: 100, y: 150),
+                                                  end: CGPoint(x: 150, y: 120))
+        check(abs(afterMove.rect.minX - 0.25) < 1e-6
+              && abs(afterMove.rect.minY - (1.0 / 3.0 + 0.1)) < 1e-6
+              && abs(afterMove.rect.width - 0.5) < 1e-6
+              && abs(afterMove.rect.height - 0.5) < 1e-6,
+              "框内拖拽走真实鼠标链路整体移动选区")
+        let afterResize = overlay.debugSimulateDrag(start: CGPoint(x: 300, y: 20),
+                                                    end: CGPoint(x: 340, y: 10))
+        check(abs(afterResize.rect.minX - 0.25) < 1e-6
+              && abs(afterResize.rect.minY - (1.0 / 3.0 + 0.1)) < 1e-6
+              && abs(afterResize.rect.width - 0.6) < 1e-6
+              && abs(afterResize.rect.height - (160.0 / 300.0)) < 1e-6,
+              "拖右下角把手走真实鼠标链路缩放选区")
+        let redrawn = overlay.debugSimulateDrag(start: CGPoint(x: 10, y: 280),
+                                                end: CGPoint(x: 50, y: 240))
+        check(abs(redrawn.rect.minX - 0.025) < 1e-6
+              && abs(redrawn.rect.width - 0.1) < 1e-6,
+              "框外拖拽仍然重新画框")
+        check(overlay.debugDescriptionText().contains("handles=8"),
+              "叠加层诊断输出包含把手数量")
 
         // 1.11 轨迹解析与 GPS 写入（GPX / TCX、小米伪 Z 修正、匹配、写入参数）
         let zulu = GPSTrack.parseTime("2026-09-26T09:34:29.000Z")
@@ -348,9 +911,11 @@ enum SelfTest {
         try? FileManager.default.removeItem(at: fitTemp)
 
         // 1.7 本机真实 FIT 回归（样本不存在时跳过，保证其它机器上自检也能跑）
-        let realFIT = URL(fileURLWithPath: "/Volumes/machack2/download/20261004/20261004健走_Z.fit")
-        let realGPX = URL(fileURLWithPath: "/Volumes/machack2/download/20261004/20261004健走_Z.gpx")
-        if FileManager.default.fileExists(atPath: realFIT.path) {
+        let realFIT = firstExistingURL(["/Volumes/machack2/download/photo_images/20261004/20261004健走_Z.fit",
+                                         "/Volumes/machack2/download/20261004/20261004健走_Z.fit"])
+        let realGPX = firstExistingURL(["/Volumes/machack2/download/photo_images/20261004/20261004健走_Z.gpx",
+                                         "/Volumes/machack2/download/20261004/20261004健走_Z.gpx"])
+        if let realFIT {
             do {
                 let fit = try GPSTrack.load(url: realFIT, xiaomiCorrection: false)
                 check(fit.info.total == 2400 && fit.info.withTime == 2400,
@@ -360,7 +925,7 @@ enum SelfTest {
                       && abs((first?.latitude ?? 0) - 34.227386) < 1e-5
                       && abs((first?.longitude ?? 0) - 117.161217) < 1e-5,
                       "真实 FIT 首点时间 / 坐标与独立解码结果一致")
-                if FileManager.default.fileExists(atPath: realGPX.path) {
+                if let realGPX {
                     let gpx = try GPSTrack.load(url: realGPX, xiaomiCorrection: false)
                     let gpxFirst = GPSTrack.sortedByTime(gpx.points).first
                     check(gpx.info.total == fit.info.total
@@ -377,8 +942,9 @@ enum SelfTest {
         } else {
             print("SKIP  本机无真实 FIT 样本，跳过端到端对照")
         }
-        let hikingFIT = URL(fileURLWithPath: "/Volumes/machack2/download/20260728/Hiking_20260728_090715.fit")
-        if FileManager.default.fileExists(atPath: hikingFIT.path) {
+        let hikingFIT = firstExistingURL(["/Volumes/machack2/download/photo_images/20260728/Hiking_20260728_090715.fit",
+                                           "/Volumes/machack2/download/20260728/Hiking_20260728_090715.fit"])
+        if let hikingFIT {
             if let loaded = try? GPSTrack.load(url: hikingFIT, xiaomiCorrection: false) {
                 check(loaded.info.total == 4041 && loaded.info.withTime == 4041,
                       "第二个真实 FIT（20260728 徒步）解析出 4041 个有效点")
@@ -657,6 +1223,54 @@ enum SelfTest {
             print("SKIP  目录中没有带 GPS 的照片")
         }
 
+        // 3.9 裁剪导出（1.8.5）：按原图像素裁剪，JPG 逐字段保留 EXIF，PNG 无损可解码
+        if let sample = images.first {
+            let crop = CropRect(rect: CGRect(x: 0.1, y: 0.1, width: 0.6, height: 0.6))
+            do {
+                let jpg = try CropExporter.export(sample, cropRect: crop, format: .jpg,
+                                                  to: scratch.appendingPathComponent("crop-out.jpg"),
+                                                  quality: 0.9)
+                let expected: CGSize
+                if let full = ImageDecoder.fullSize(url: sample.url)?.cgImage {
+                    let rect = crop.pixelRect(width: full.width, height: full.height)
+                    expected = rect.size
+                } else {
+                    expected = .zero
+                }
+                check(expected.width > 0 && jpg.pixelSize == expected,
+                      "裁剪 JPG 按全尺寸图像的像素矩形输出 \(Int(jpg.pixelSize.width))×\(Int(jpg.pixelSize.height))")
+                check(jpg.metadataPreserved && jpg.metadataGroupCount > 0,
+                      "裁剪 JPG 写入了 \(jpg.metadataGroupCount) 组原始元数据")
+                compareEXIF(source: sample.url, output: jpg.url,
+                            name: "裁剪 \(sample.name)", check: check)
+                let png = try CropExporter.export(sample, cropRect: crop, format: .png,
+                                                  to: scratch.appendingPathComponent("crop-out.png"),
+                                                  quality: 0.9)
+                check(png.pixelSize == expected
+                      && ImageDecoder.pixelSize(for: png.url) == expected,
+                      "裁剪 PNG 无损输出且解码尺寸与 JPG 一致")
+            } catch {
+                check(false, "裁剪导出 \(sample.name): \(error.localizedDescription)")
+            }
+        } else {
+            print("SKIP  目录中没有可做裁剪导出的照片")
+        }
+
+        // 3.10 Vision OCR：合成印刷体文字图，验证本机识别链路（识别率随系统版本浮动）
+        if let textImage = makeSelfTestTextImage("PHOTO 2026") {
+            do {
+                let result = try OCRReader.read(textImage)
+                let upper = result.text.uppercased()
+                print("INFO  OCR 合成样本: lines=\(result.lines.count) text=\(result.text)")
+                check(!result.text.isEmpty && (upper.contains("PHOTO") || upper.contains("2026")),
+                      "本机 Vision 识别到合成文字并可输出可复制文本")
+            } catch {
+                print("SKIP  Vision 识别不可用（\(error.localizedDescription)）")
+            }
+        } else {
+            print("SKIP  无法生成合成文字图")
+        }
+
         // 4. 生成一张 HEIC 并验证解码链路（覆盖本机没有 HEIC 样本的情况）
         if let first = images.first, let cg = ImageDecoder.fullSize(url: first.url)?.cgImage {
             let heicURL = scratch.appendingPathComponent("generated.heic")
@@ -712,6 +1326,15 @@ enum SelfTest {
         try? FileManager.default.removeItem(at: scratch)
         return failures == 0 ? 0 : 1
     }
+}
+
+/// 素材目录可能被整理到 photo_images/ 下，按顺序找第一个存在的路径。
+private func firstExistingPath(_ candidates: [String]) -> String? {
+    candidates.first { FileManager.default.fileExists(atPath: $0) }
+}
+
+private func firstExistingURL(_ candidates: [String]) -> URL? {
+    firstExistingPath(candidates).map { URL(fileURLWithPath: $0) }
 }
 
 private final class MenuProbe: NSObject {
@@ -890,4 +1513,38 @@ private func syntheticFIT(bigEndian: Bool, compressedSecond: Bool) -> Data {
                UInt8((size >> 16) & 0xFF), UInt8((size >> 24) & 0xFF)]
     header += [0x2E, 0x46, 0x49, 0x54, 0x00, 0x00] // ".FIT" + header CRC（本解析器不校验 CRC）
     return Data(header + body + [0x00, 0x00])        // file CRC
+}
+
+// MARK: - 1.8.4 锐度自检样本构造
+
+/// 从 8-bit 灰度像素构造 CGImage（data 第 0 行对应图像顶部）。
+/// 1.8.5 OCR 自检样本：白底黑字，用 AppKit 文本绘制生成 CGImage。
+private func makeSelfTestTextImage(_ text: String) -> CGImage? {
+    let width = 900, height = 240
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                     isPlanar: false, colorSpaceName: .deviceRGB,
+                                     bytesPerRow: 0, bitsPerPixel: 0),
+          let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    (text as NSString).draw(at: NSPoint(x: 40, y: 60), withAttributes: [
+        .font: NSFont.boldSystemFont(ofSize: 96),
+        .foregroundColor: NSColor.black
+    ])
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.cgImage
+}
+
+private func makeSelfTestGrayImage(width: Int, height: Int, pixels: [UInt8]) -> CGImage? {
+    guard pixels.count == width * height,
+          let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+    return CGImage(width: width, height: height,
+                   bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+                   space: CGColorSpaceCreateDeviceGray(),
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                   provider: provider, decode: nil,
+                   shouldInterpolate: false, intent: .defaultIntent)
 }
